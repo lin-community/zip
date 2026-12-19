@@ -1,0 +1,509 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun AssertOk(t: ^testing.Test, r: Unit ! ZipError) {
+	match r {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+}
+
+fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+// Builds a minimal raw single-entry Store ZIP archive without path validation
+// so Zip Slip / traversal rejection can be tested against malicious archives.
+fun BuildRawSingleEntryZip(rawName: String, payload: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	let crc = Crc32Bytes(payload)
+	let sz = payload.Len() as U32
+
+	// Local File Header
+	WriteU32LE(out, 0x04034B50 as U32)
+	WriteU16LE(out, 10 as U16)
+	WriteU16LE(out, 0x0800 as U16)
+	WriteU16LE(out, METHOD_STORE)
+	WriteU16LE(out, 0 as U16)
+	WriteU16LE(out, 0 as U16)
+	WriteU32LE(out, crc)
+	WriteU32LE(out, sz)
+	WriteU32LE(out, sz)
+	WriteU16LE(out, rawName.Len() as U16)
+	WriteU16LE(out, 0 as U16)
+	AppendStringBytes(out, rawName)
+	var i: I64 = 0
+	for i < payload.Len() {
+		out.Push(payload[i])
+		i += 1
+	}
+
+	// Central Directory Header
+	let cdOff = out.Len() as U32
+	WriteU32LE(out, 0x02014B50 as U32)
+	WriteU16LE(out, 20 as U16)
+	WriteU16LE(out, 10 as U16)
+	WriteU16LE(out, 0x0800 as U16)
+	WriteU16LE(out, METHOD_STORE)
+	WriteU16LE(out, 0 as U16)
+	WriteU16LE(out, 0 as U16)
+	WriteU32LE(out, crc)
+	WriteU32LE(out, sz)
+	WriteU32LE(out, sz)
+	WriteU16LE(out, rawName.Len() as U16)
+	WriteU16LE(out, 0 as U16)
+	WriteU16LE(out, 0 as U16)
+	WriteU16LE(out, 0 as U16)
+	WriteU16LE(out, 0 as U16)
+	WriteU32LE(out, 0 as U32)
+	WriteU32LE(out, 0 as U32)
+	AppendStringBytes(out, rawName)
+	let cdSize = out.Len() as U32 - cdOff
+
+	// EOCD
+	WriteU32LE(out, 0x06054B50 as U32)
+	WriteU16LE(out, 0 as U16)
+	WriteU16LE(out, 0 as U16)
+	WriteU16LE(out, 1 as U16)
+	WriteU16LE(out, 1 as U16)
+	WriteU32LE(out, cdSize)
+	WriteU32LE(out, cdOff)
+	WriteU16LE(out, 0 as U16)
+	out
+}
+
+@Test
+fun TestCrc32Vectors(t: ^testing.Test) {
+	t.Equal(Crc32Bytes([]), 0x00000000 as U32)
+	t.Equal(Crc32Bytes(StringToBytes("123456789")), 0xCBF43926 as U32)
+}
+
+@Test
+fun TestStoreRoundTrip(t: ^testing.Test) {
+	var w = Writer.New()
+	AssertOk(t, w.AddText("hello.txt", "Hello, Lin ZIP!", METHOD_STORE))
+	AssertOk(t, w.AddStore("empty.bin", []))
+
+	let allBytes: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		allBytes.Push(i as U8)
+		i += 1
+	}
+	AssertOk(t, w.AddStore("bin/all_bytes.bin", allBytes))
+
+	let archiveBytes = match w.Finish() {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+
+	let arch = match Archive.Open(archiveBytes) {
+
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+
+	let hello = match arch.ReadText("hello.txt") {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(hello, "Hello, Lin ZIP!")
+
+	let empty = match arch.Read("empty.bin") {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Read empty failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(empty.Len(), 0)
+
+	let gotAll = match arch.Read("bin/all_bytes.bin") {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Read all_bytes failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Assert(BytesEqual(gotAll, allBytes))
+}
+
+@Test
+fun TestDeflateRoundTrip(t: ^testing.Test) {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 40 {
+		sb.Append("The quick brown fox jumps over the lazy dog. 0123456789!\n")
+		i += 1
+	}
+	let repetitive = sb.Build()
+
+	// Overlapping RLE-style pattern (1000 identical bytes)
+	let rle: List[U8] = []
+	i = 0
+	for i < 1000 {
+		rle.Push(b'A')
+		i += 1
+	}
+
+	// Pseudo-random incompressible bytes to exercise stored-block fallback
+	let noisy: List[U8] = []
+	var state: U32 = 0x12345678 as U32
+	i = 0
+	for i < 300 {
+		state = state * 1664525 as U32 + 1013904223 as U32
+		noisy.Push((state >> 24 & 0xFF as U32) as U8)
+		i += 1
+	}
+
+	var w = Writer.New()
+	AssertOk(t, w.AddText("text.txt", repetitive, METHOD_DEFLATE))
+	AssertOk(t, w.AddDeflate("rle.bin", rle))
+	AssertOk(t, w.AddDeflate("noisy.bin", noisy))
+	AssertOk(t, w.AddDeflate("empty.txt", []))
+
+	let zipBytes = match w.Finish() {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+
+	let arch = match Archive.Open(zipBytes) {
+
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Verify compression actually shrank repetitive inputs
+	if let .Some(textEntry) = arch.Find("text.txt") {
+		t.Equal(textEntry.method, METHOD_DEFLATE)
+		t.Equal(textEntry.MethodName(), "deflate")
+		t.Assert(textEntry.compressedSize as I64 < textEntry.uncompressedSize as I64)
+	} else {
+		t.Fail("text.txt entry missing")
+	}
+
+	if let .Some(rleEntry) = arch.Find("rle.bin") {
+		t.Assert(rleEntry.compressedSize as I64 < 50)
+	} else {
+		t.Fail("rle.bin entry missing")
+	}
+
+	let gotRep = match arch.ReadText("text.txt") {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText text.txt failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(gotRep, repetitive)
+
+	let gotRle = match arch.Read("rle.bin") {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Read rle.bin failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Assert(BytesEqual(gotRle, rle))
+
+	let gotNoisy = match arch.Read("noisy.bin") {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Read noisy.bin failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Assert(BytesEqual(gotNoisy, noisy))
+
+	let gotEmpty = match arch.Read("empty.txt") {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Read empty.txt failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(gotEmpty.Len(), 0)
+}
+
+@Test
+fun TestInflateDynamicHuffmanBlock(t: ^testing.Test) {
+	// RFC 1951 BTYPE=0 stored block for "Hello":
+	let storedHello: List[U8] = [0x01 as U8, 0x05 as U8, 0x00 as U8, 0xFA as U8, 0xFF as U8, b'H', b'e', b'l', b'l', b'o']
+	let outStored = match Inflate(storedHello) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Inflate stored failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToString(outStored), "Hello")
+
+	// Known-good RFC 1951 fixed Huffman block (BTYPE=1) for "Hello" (from zlib):
+	let fixedHello: List[U8] = [0xF3 as U8, 0x48 as U8, 0xCD as U8, 0xC9 as U8, 0xC9 as U8, 0x07 as U8, 0x00 as U8]
+	let outFixed = match Inflate(fixedHello) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Inflate fixed failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToString(outFixed), "Hello")
+
+	// Known-good RFC 1951 dynamic Huffman block (BTYPE=2) produced by zlib:
+	let dynStream: List[U8] = [0xE5 as U8, 0x8D as U8, 0x5D as U8, 0x0A as U8, 0x80 as U8, 0x30 as U8, 0x0C as U8, 0x83 as U8, 0xAF as U8, 0x92 as U8, 0xAB as U8, 0x45 as U8, 0x1D as U8, 0x6B as U8, 0x71 as U8, 0x75 as U8, 0x65 as U8, 0x3F as U8, 0x20 as U8, 0x9E as U8, 0xDE as U8, 0x0E as U8, 0xBC as U8, 0x85 as U8, 0x0F as U8, 0xF9 as U8, 0x68 as U8, 0x48 as U8, 0x9B as U8, 0xB2 as U8, 0xB8 as U8, 0x10 as U8, 0x5B as U8, 0x1A as U8, 0x44 as U8, 0xA6 as U8, 0x19 as U8, 0x71 as U8, 0xA4 as U8, 0x12 as U8, 0x73 as U8, 0xF2 as U8, 0xAE as U8, 0xA5 as U8, 0x5E as U8, 0x78 as U8, 0x56 as U8, 0xB0 as U8, 0x34 as U8, 0x64 as U8, 0x51 as U8, 0x6B as U8, 0xE0 as U8, 0xA4 as U8, 0x3B as U8, 0x51 as U8, 0x68 as U8, 0xDB as U8, 0x41 as U8, 0xD8 as U8, 0xC4 as U8, 0x35 as U8, 0x71 as U8, 0x2B as U8, 0xAA as U8, 0xE9 as U8, 0xDE as U8, 0xE2 as U8, 0xC2 as U8, 0x15 as U8, 0x4D as U8, 0x2A as U8, 0xBA as U8, 0xE6 as U8, 0x28 as U8, 0x1B as U8, 0x9C as U8, 0x98 as U8, 0x5F as U8, 0x95 as U8, 0x8B as U8, 0x62 as U8, 0x0F as U8, 0x85 as U8, 0x8D as U8, 0xE5 as U8, 0x94 as U8, 0x09 as U8, 0xFE as U8, 0xF4 as U8, 0xF7 as U8, 0x0B as U8]
+	let expectedDyn = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega "
+	let outDyn = match Inflate(dynStream) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Inflate dynamic failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToString(outDyn), expectedDyn)
+}
+
+@Test
+fun TestDirectoryListingAndMetadata(t: ^testing.Test) {
+	var w = Writer.New()
+	w.SetComment("Lin community zip archive")
+	AssertOk(t, w.AddDir("docs"))
+	AssertOk(t, w.AddText("docs/readme.txt", "Documentation", METHOD_STORE))
+	AssertOk(t, w.AddText("src/main.lin", "pub fun Main() -> I64 { 0 }\n", METHOD_DEFLATE))
+
+	let zipBytes = match w.Finish() {
+
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+
+	let arch = match Archive.Open(zipBytes) {
+
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(arch.Comment(), "Lin community zip archive")
+	let names = arch.EntryNames()
+	t.Equal(names.Len(), 3)
+	t.Equal(names[0], "docs/")
+	t.Equal(names[1], "docs/readme.txt")
+	t.Equal(names[2], "src/main.lin")
+
+	let entries = arch.Entries()
+	t.Assert(entries[0].IsDir())
+	t.Equal(entries[0].MethodName(), "store")
+	t.Assert(!entries[1].IsDir())
+	t.Equal(entries[1].MethodName(), "store")
+	t.Assert(!entries[2].IsDir())
+	t.Equal(entries[2].MethodName(), "deflate")
+}
+
+@Test
+fun TestCrcMismatchDetection(t: ^testing.Test) {
+	var w = Writer.New()
+	AssertOk(t, w.AddText("data.txt", "integrity check payload", METHOD_STORE))
+	let zipBytes = match w.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Corrupt one byte inside the stored payload (after 30-byte LFH + 8-byte name "data.txt").
+	let payloadPos: I64 = 30 + 8
+	zipBytes.Set(payloadPos, zipBytes[payloadPos] ^ 0xFF as U8)
+
+	let arch = match Archive.Open(zipBytes) {
+
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+
+	match arch.Read("data.txt") {
+		.Ok(_) => t.Fail("expected CRC mismatch error")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.CrcMismatch)
+	}
+}
+
+@Test
+fun TestPathTraversalRejection(t: ^testing.Test) {
+	let badPaths = ["", "../evil.txt", "a/../../evil.txt", "a/b/..", "/etc/passwd", "\\windows\\system32\\cmd.exe", "C:evil.txt", "C:/evil.txt", "d:\\evil.txt", "foo/bar:baz.txt"]
+
+	for p in badPaths {
+		match ValidateEntryName(p) {
+			.Ok(clean) => t.Fail("expected UnsafePath for '" + p + "', got '" + clean + "'")
+			.Err(e) => t.Assert(e.kind == ZipErrorKind.UnsafePath)
+		}
+	}
+
+	// Null byte in entry name
+	let sb = StringBuilder.New()
+	sb.Append("good")
+	sb.AppendByte(0 as U8)
+	sb.Append(".txt")
+	let nullName = sb.Build()
+	match ValidateEntryName(nullName) {
+		.Ok(_) => t.Fail("expected UnsafePath for null byte path")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.UnsafePath)
+	}
+
+	// Valid relative paths should pass and normalize separators
+	let cleanFile = match ValidateEntryName("dir\\sub/file.txt") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("valid path rejected: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cleanFile, "dir/sub/file.txt")
+
+	// Malicious ZIP archives must be rejected by Archive.ExtractTo
+	let tmpDir = t.TempDir()
+	let evilPayloads = ["../escape.txt", "/abs_escape.txt", "C:/drive_escape.txt"]
+	for evil in evilPayloads {
+		let maliciousZip = BuildRawSingleEntryZip(evil, StringToBytes("pwned"))
+		let arch = match Archive.Open(maliciousZip) {
+			.Ok(a) => a
+			.Err(e) => {
+				t.Fail("Open malicious zip failed: " + e.ToString())
+				return
+			}
+		}
+		match arch.ExtractTo(tmpDir) {
+			.Ok(_) => t.Fail("ExtractTo should have rejected: " + evil)
+			.Err(e) => t.Assert(e.kind == ZipErrorKind.UnsafePath)
+		}
+	}
+}
+
+@Test
+fun TestFileWriteAndSafeExtract(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let zipPath = tmpDir + "/sample.zip"
+	let outDir = tmpDir + "/extracted"
+
+	var w = Writer.New()
+	AssertOk(t, w.AddDir("nested"))
+	AssertOk(t, w.AddText("nested/a.txt", "Stored content", METHOD_STORE))
+	AssertOk(t, w.AddText("nested/b.txt", "Deflated content repeated repeated repeated repeated!", METHOD_DEFLATE))
+	AssertOk(t, w.WriteToFile(zipPath))
+
+	let arch = match Archive.OpenFile(zipPath) {
+
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("OpenFile failed: " + e.ToString())
+			return
+		}
+	}
+
+	let extracted = match arch.ExtractTo(outDir) {
+
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("ExtractTo failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(extracted.Len(), 3)
+
+	t.Assert(fs.IsDirectory(outDir + "/nested"))
+	let gotA = match fs.ReadText(outDir + "/nested/a.txt") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText a.txt failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(gotA, "Stored content")
+
+	let gotB = match fs.ReadText(outDir + "/nested/b.txt") {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText b.txt failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(gotB, "Deflated content repeated repeated repeated repeated!")
+}
+
+@Test
+fun TestInvalidFormatAndErrors(t: ^testing.Test) {
+	match Archive.Open(StringToBytes("not a zip")) {
+		.Ok(_) => t.Fail("expected InvalidFormat")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.InvalidFormat)
+	}
+
+	var w = Writer.New()
+	AssertOk(t, w.AddText("only.txt", "hi", METHOD_STORE))
+	let bytes = match w.Finish() {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	let arch = match Archive.Open(bytes) {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+	match arch.Read("missing.txt") {
+		.Ok(_) => t.Fail("expected EntryNotFound")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.EntryNotFound)
+	}
+
+	// Reserved block type 3 in DEFLATE stream
+	match Inflate([0x07 as U8]) {
+		.Ok(_) => t.Fail("expected CorruptDeflate")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.CorruptDeflate)
+	}
+}

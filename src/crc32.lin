@@ -1,0 +1,35 @@
+//! IEEE 802.3 CRC-32 checksum over raw byte lists.
+
+/// Computes the IEEE 802.3 CRC-32 checksum of `data`.
+pub fun Crc32Bytes(data: List[U8]) -> U32 {
+	let table = MakeCrc32Table()
+	var crc: U32 = 0xFFFFFFFF as U32
+	var i: I64 = 0
+	let n = data.Len()
+	for i < n {
+		let idx = ((crc ^ data[i] as U32) & 0xFF as U32) as I64
+		crc = crc >> 8 ^ table[idx]
+		i += 1
+	}
+	crc ^ 0xFFFFFFFF as U32
+}
+
+fun MakeCrc32Table() -> List[U32] {
+	let table: List[U32] = []
+	var i: I64 = 0
+	for i < 256 {
+		var c: U32 = i as U32
+		var b: I64 = 0
+		for b < 8 {
+			if c & 1 as U32 != 0 as U32 {
+				c = c >> 1 ^ 0xEDB88320 as U32
+			} else {
+				c = c >> 1
+			}
+			b += 1
+		}
+		table.Push(c)
+		i += 1
+	}
+	table
+}

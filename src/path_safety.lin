@@ -1,0 +1,99 @@
+//! Safe ZIP entry path validation to prevent Zip Slip and path traversal attacks.
+
+fun IsAsciiAlpha(b: U8) -> Bool {
+	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z'
+}
+
+/// Validates a ZIP entry path and returns a clean relative path using `/` separators.
+///
+/// Rejects empty paths, null bytes, control characters, absolute paths (leading `/` or `\`),
+/// Windows drive prefixes (such as `C:`), and any `..` traversal component.
+pub fun ValidateEntryName(name: String) -> String ! ZipError {
+	let n = name.Len()
+	if n == 0 { return .Err(ZipError.New(.UnsafePath, "zip: empty entry name")) }
+
+	// Reject leading path separators (absolute or UNC paths).
+	let first = name.ByteAt(0)
+	if first == b'/' || first == b'\\' {
+		return .Err(ZipError.New(.UnsafePath, "zip: absolute path not allowed: " + name))
+	}
+
+	// Reject Windows drive letter prefix such as `C:` or `C:/foo`.
+	if n >= 2 && IsAsciiAlpha(first) && name.ByteAt(1) == b':' {
+		return .Err(ZipError.New(.UnsafePath, "zip: drive prefix not allowed: " + name))
+	}
+
+	let isDir = name.ByteAt(n - 1) == b'/' || name.ByteAt(n - 1) == b'\\'
+
+	// Scan bytes for null/control characters and split into normalized segments.
+	let segments: List[String] = []
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		var isSep = false
+		if i == n {
+			isSep = true
+		} else {
+			let b = name.ByteAt(i)
+			if b == 0 {
+				return .Err(ZipError.New(.UnsafePath, "zip: null byte in entry name"))
+			}
+			if b < 32 {
+				return .Err(ZipError.New(.UnsafePath, "zip: control character in entry name"))
+			}
+			if b == b'/' || b == b'\\' {
+				isSep = true
+			}
+		}
+
+		if isSep {
+			if i > segStart {
+				let seg = name.Slice(segStart, i)
+				if seg == ".." {
+					return .Err(ZipError.New(.UnsafePath, "zip: path traversal component '..' not allowed: " + name))
+				}
+				if seg.Contains(":") {
+					return .Err(ZipError.New(.UnsafePath, "zip: colon not allowed in path component: " + name))
+				}
+				if seg != "." {
+					segments.Push(seg)
+				}
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+
+	if segments.Len() == 0 {
+		return .Err(ZipError.New(.UnsafePath, "zip: entry name resolves to empty path: " + name))
+	}
+
+	let sb = StringBuilder.New()
+	var sIdx: I64 = 0
+	for sIdx < segments.Len() {
+		if sIdx > 0 {
+			sb.Append("/")
+		}
+		sb.Append(segments[sIdx])
+		sIdx += 1
+	}
+	if isDir {
+		sb.Append("/")
+	}
+	.Ok(sb.Build())
+}
+
+/// Joins `destDir` with a validated ZIP `entryName`, guaranteeing the result stays inside `destDir`.
+pub fun SafeExtractPath(destDir: String, entryName: String) -> String ! ZipError {
+	let clean = try ValidateEntryName(entryName)
+	var trimmed = clean
+	if trimmed.EndsWith("/") {
+		trimmed = trimmed.Slice(0, trimmed.Len() - 1)
+	}
+	if destDir == "" || destDir == "." { return .Ok(trimmed) }
+	var base = destDir
+	for base.Len() > 1 && (base.ByteAt(base.Len() - 1) == b'/' || base.ByteAt(base.Len() - 1) == b'\\') {
+		base = base.Slice(0, base.Len() - 1)
+	}
+	.Ok(base + "/" + trimmed)
+}
