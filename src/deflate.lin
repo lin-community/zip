@@ -4,6 +4,9 @@
 //! and deflating via LZ77 hash-chain matching with fixed Huffman coding (falling back to
 //! stored blocks when input is incompressible).
 
+/// Default cap (256 MiB) on inflated output bytes to bound decompression bombs.
+pub const DEFAULT_MAX_INFLATE_BYTES: I64 = 256 * 1024 * 1024
+
 struct BitReader {
 	data: List[U8]
 	bytePos: I64
@@ -84,7 +87,7 @@ def BitReader {
 		.Err(ZipError.New(.CorruptDeflate, "zip: invalid huffman code"))
 	}
 
-	fun InflateHuffmanBlock(var self, litTree: HuffmanTree, distTree: HuffmanTree, out: List[U8]) -> Unit ! ZipError {
+	fun InflateHuffmanBlock(var self, litTree: HuffmanTree, distTree: HuffmanTree, out: List[U8], maxOutput: I64) -> Unit ! ZipError {
 		let lenBase = LengthBaseTable()
 		let lenExtra = LengthExtraTable()
 		let distBase = DistBaseTable()
@@ -93,6 +96,9 @@ def BitReader {
 		for true {
 			let sym = try self.DecodeSymbol(litTree)
 			if sym < 256 {
+				if out.Len() >= maxOutput {
+					return .Err(ZipError.New(.SizeMismatch, "zip: inflated output exceeds configured size limit"))
+				}
 				out.Push(sym as U8)
 			} else if sym == 256 {
 				return .Ok(.())
@@ -118,6 +124,9 @@ def BitReader {
 				}
 				if dist <= 0 || dist > out.Len() {
 					return .Err(ZipError.New(.CorruptDeflate, "zip: deflate back-reference exceeds output window"))
+				}
+				if out.Len() > maxOutput - length {
+					return .Err(ZipError.New(.SizeMismatch, "zip: inflated output exceeds configured size limit"))
 				}
 
 				var k: I64 = 0
@@ -301,8 +310,11 @@ fun BuildFixedDistTree() -> HuffmanTree ! ZipError {
 	BuildHuffman(lens)
 }
 
-/// Decompresses a raw RFC 1951 DEFLATE byte stream.
-pub fun Inflate(data: List[U8]) -> List[U8] ! ZipError {
+/// Decompresses a raw RFC 1951 DEFLATE byte stream, rejecting output larger than `maxOutput` bytes.
+pub fun InflateWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! ZipError {
+	if maxOutput < 0 {
+		return .Err(ZipError.New(.InvalidFormat, "zip: inflate output limit cannot be negative"))
+	}
 	var reader = BitReader.New(data)
 	let out: List[U8] = []
 	let clOrder = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
@@ -319,6 +331,9 @@ pub fun Inflate(data: List[U8]) -> List[U8] ! ZipError {
 			if len ^ 0xFFFF != nlen {
 				return .Err(ZipError.New(.CorruptDeflate, "zip: stored block LEN/NLEN mismatch"))
 			}
+			if len > maxOutput - out.Len() {
+				return .Err(ZipError.New(.SizeMismatch, "zip: inflated output exceeds configured size limit"))
+			}
 			var i: I64 = 0
 			for i < len {
 				let b = try reader.ReadAlignedByte()
@@ -328,7 +343,7 @@ pub fun Inflate(data: List[U8]) -> List[U8] ! ZipError {
 		} else if btype == 1 {
 			let litTree = try BuildFixedLitLenTree()
 			let distTree = try BuildFixedDistTree()
-			try reader.InflateHuffmanBlock(litTree, distTree, out)
+			try reader.InflateHuffmanBlock(litTree, distTree, out, maxOutput)
 		} else if btype == 2 {
 			let hlit = try reader.ReadBits(5) + 257
 			let hdist = try reader.ReadBits(5) + 1
@@ -404,7 +419,7 @@ pub fun Inflate(data: List[U8]) -> List[U8] ! ZipError {
 
 			let litTree = try BuildHuffman(litLens)
 			let distTree = try BuildHuffman(distLens)
-			try reader.InflateHuffmanBlock(litTree, distTree, out)
+			try reader.InflateHuffmanBlock(litTree, distTree, out, maxOutput)
 		} else {
 			return .Err(ZipError.New(.CorruptDeflate, "zip: reserved deflate block type 3"))
 		}
@@ -415,6 +430,11 @@ pub fun Inflate(data: List[U8]) -> List[U8] ! ZipError {
 	}
 
 	.Ok(out)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE byte stream with the default 256 MiB output limit.
+pub fun Inflate(data: List[U8]) -> List[U8] ! ZipError {
+	InflateWithLimit(data, DEFAULT_MAX_INFLATE_BYTES)
 }
 
 fun ReverseBits(code: I64, bits: I64) -> I64 {
@@ -473,7 +493,7 @@ fun DeflateStored(data: List[U8]) -> List[U8] {
 			chunk = 65535
 		}
 		let isFinal = pos + chunk >= n
-		out.Push(if isFinal { 1 } else { 0 } as U8)
+		out.Push((if isFinal { 1 } else { 0 }) as U8)
 		out.Push((chunk & 0xFF) as U8)
 		out.Push((chunk >> 8 & 0xFF) as U8)
 		let nlen = chunk ^ 0xFFFF

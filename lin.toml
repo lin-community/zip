@@ -1,6 +1,7 @@
 [package]
 name = "zip"
 version = "0.1.0"
+lin = ">=0.18.0"
 entry = "src"
 description = "Pure-Lin ZIP archive reader and writer with Store and Deflate support."
 description_zh = "纯 Lin 实现的 ZIP 归档读写库，支持 Store 与 Deflate 压缩。"

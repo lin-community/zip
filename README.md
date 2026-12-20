@@ -10,7 +10,8 @@ Pure-Lin ZIP archive reader and writer library for the [Lin](https://github.com/
   - Supports inflating stored (`BTYPE=0`), fixed Huffman (`BTYPE=1`), and dynamic Huffman (`BTYPE=2`) blocks.
   - Compresses with LZ77 hash-chain matching + fixed Huffman coding, automatically falling back to stored blocks on incompressible data.
 - **Archive Reading**: Parses End of Central Directory (EOCD), Central Directory File Headers, Local File Headers, entry metadata, and verifies uncompressed size and IEEE 802.3 CRC-32 checksums.
-- **Safe Extraction (Zip Slip Protection)**: Validates all entry paths before touching the filesystem, rejecting empty paths, null bytes, control characters, absolute paths (`/` or `\`), Windows drive prefixes (`C:`), colons, and `..` traversal components.
+- **Safe Extraction (Zip Slip Protection)**: Validates all entry paths before touching the filesystem, rejecting empty paths, null bytes, control characters, absolute paths (`/` or `\`), Windows drive prefixes (`C:`), colons, `..` traversal components, Windows trailing spaces/dots, reserved device names (`CON`, `NUL`, `COM1..9`, `LPT1..9`, ...), and symbolic-link entries. Local-file-header names, CRCs, and sizes are cross-checked against the Central Directory.
+- **Decompression Bomb Limits**: `Inflate`, `ReadEntry`, and `ExtractTo` default to a 256 MiB per-entry uncompressed cap; use `InflateWithLimit` / `ReadEntryWithLimit` for custom limits. Writer APIs return errors instead of truncating names over 65535 bytes or offsets/sizes over 32 bits.
 - **Archive Writing**: Builds valid ZIP archives in memory or directly to disk with Store/Deflate entries, directory entries, UTF-8 filename flags, CRC-32, Central Directory, and EOCD comments.
 - **Zero External Dependencies**: Self-contained pure-Lin implementation.
 
@@ -88,10 +89,10 @@ pub fun Main() -> I64 {
 
 - `METHOD_STORE`, `METHOD_DEFLATE`: Compression method constants (`0`, `8`).
 - `Writer`: `New`, `SetComment`, `AddStore`, `AddDeflate`, `AddBytes`, `AddText`, `AddDir`, `Finish`, `WriteToFile`.
-- `Archive`: `Open`, `OpenFile`, `Entries`, `EntryNames`, `Comment`, `Find`, `ReadEntry`, `Read`, `ReadText`, `ExtractTo`.
+- `Archive`: `Open`, `OpenFile`, `Entries`, `EntryNames`, `Comment`, `Find`, `ReadEntry`, `ReadEntryWithLimit`, `Read`, `ReadText`, `ExtractTo`.
 - `Entry`: `name`, `method`, `crc32`, `compressedSize`, `uncompressedSize`, `modTime`, `modDate`, `flags`, `externalAttr`, `localHeaderOffset`, `comment`, `IsDir`, `MethodName`.
 - `ValidateEntryName`, `SafeExtractPath`: Zip Slip / path traversal validators.
-- `Deflate`, `Inflate`, `Crc32Bytes`, `BytesToString`, `StringToBytes`: Low-level helpers.
+- `Deflate`, `Inflate`, `InflateWithLimit`, `Crc32Bytes`, `BytesToString`, `StringToBytes`: Low-level helpers.
 - `ZipError`, `ZipErrorKind`: Structured error reporting (`InvalidFormat`, `UnsupportedMethod`, `CrcMismatch`, `SizeMismatch`, `CorruptDeflate`, `UnsafePath`, `EntryNotFound`, `IoError`).
 
 ## Development / 开发与测试
