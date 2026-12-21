@@ -20,6 +20,16 @@ fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
 	true
 }
 
+fun FillBytes(value: U8, count: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push(value)
+		i += 1
+	}
+	out
+}
+
 // Builds a minimal raw single-entry Store ZIP archive without path validation
 // so Zip Slip / traversal rejection can be tested against malicious archives.
 fun BuildRawSingleEntryZip(rawName: String, payload: List[U8]) -> List[U8] {
@@ -862,4 +872,136 @@ fun TestReadExternalDeflateGoldenZip(t: ^testing.Test) {
 		}
 	}
 	t.Equal(text, "Hello")
+}
+
+@Test
+fun TestTotalExtractionBudgetAndLimits(t: ^testing.Test) {
+	let a = FillBytes(b'A', 1000)
+	let b = FillBytes(b'B', 1200)
+	let c = FillBytes(b'C', 800)
+
+	var w = Writer.New()
+	AssertOk(t, w.AddDeflate("a.bin", a))
+	AssertOk(t, w.AddDeflate("dir/b.bin", b))
+	AssertOk(t, w.AddStore("c.bin", c))
+	let zipBytes = match w.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+	let arch = match Archive.Open(zipBytes) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	match arch.TotalUncompressedBytes() {
+		.Ok(total) => t.Equal(total, 3000)
+		.Err(e) => t.Fail("TotalUncompressedBytes failed: " + e.ToString())
+	}
+
+	let tmpDir = t.TempDir()
+
+	// Archive-wide budget is rejected before writing any files.
+	let outTooSmall = tmpDir + "/total_too_small"
+	match arch.ExtractToWithLimits(outTooSmall, 1200, 2999) {
+		.Ok(_) => t.Fail("expected total uncompressed budget rejection")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.SizeMismatch)
+	}
+	t.Assert(!fs.Exists(outTooSmall))
+	t.Assert(!fs.Exists(outTooSmall + "/a.bin"))
+
+	// Per-entry budget is also checked during pre-validation.
+	let outEntryTooSmall = tmpDir + "/entry_too_small"
+	match arch.ExtractToWithLimits(outEntryTooSmall, 999, 10000) {
+		.Ok(_) => t.Fail("expected per-entry budget rejection")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.SizeMismatch)
+	}
+	t.Assert(!fs.Exists(outEntryTooSmall))
+
+	// Negative limits are rejected.
+	match arch.ExtractToWithLimits(tmpDir + "/neg_entry", -1, 10000) {
+		.Ok(_) => t.Fail("expected negative per-entry limit rejection")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.InvalidFormat)
+	}
+	match arch.ExtractToWithLimits(tmpDir + "/neg_total", 1000, -1) {
+		.Ok(_) => t.Fail("expected negative total limit rejection")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.InvalidFormat)
+	}
+
+	// Exact budgets succeed and round-trip all entries.
+	let outOk = tmpDir + "/exact"
+	let extracted = match arch.ExtractToWithLimits(outOk, 1200, 3000) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("ExtractToWithLimits(exact) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(extracted.Len(), 3)
+	let gotA = match fs.ReadText(outOk + "/a.bin") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText a.bin failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(gotA, BytesToString(a))
+	let gotB = match fs.ReadText(outOk + "/dir/b.bin") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText dir/b.bin failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(gotB, BytesToString(b))
+	let gotC = match fs.ReadText(outOk + "/c.bin") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText c.bin failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(gotC, BytesToString(c))
+}
+
+@Test
+fun TestBackslashAndMixedSeparatorTraversalRejection(t: ^testing.Test) {
+	let badPaths = ["..\\evil.txt", "a\\..\\..\\evil.txt", "a/..\\..\\evil.txt", "\\abs.txt", "\\\\server\\share\\evil.txt", "C:\\evil.txt", "d:..\\evil.txt"]
+	for p in badPaths {
+		match ValidateEntryName(p) {
+			.Ok(clean) => t.Fail("expected UnsafePath for '" + p + "', got '" + clean + "'")
+			.Err(e) => t.Assert(e.kind == ZipErrorKind.UnsafePath)
+		}
+	}
+
+	// Valid relative names using backslash separators still normalize rather than being rejected.
+	match ValidateEntryName("dir\\sub\\..hidden/file.txt") {
+		.Ok(clean) => t.Equal(clean, "dir/sub/..hidden/file.txt")
+		.Err(e) => t.Fail("valid backslash path rejected: " + e.ToString())
+	}
+
+	// Malicious backslash/mixed-separator archives must fail before creating destDir or files.
+	let tmpDir = t.TempDir()
+	let outDir = tmpDir + "/evil_out"
+	let evilPayloads = ["..\\escape.txt", "a\\..\\..\\escape.txt", "a/..\\..\\escape.txt", "\\\\server\\share\\escape.txt"]
+	for evil in evilPayloads {
+		let maliciousZip = BuildRawSingleEntryZip(evil, StringToBytes("pwned"))
+		let arch = match Archive.Open(maliciousZip) {
+			.Ok(a) => a
+			.Err(e) => {
+				t.Fail("Open malicious zip failed: " + e.ToString())
+				return
+			}
+		}
+		match arch.ExtractTo(outDir) {
+			.Ok(_) => t.Fail("ExtractTo should have rejected: " + evil)
+			.Err(e) => t.Assert(e.kind == ZipErrorKind.UnsafePath)
+		}
+	}
+	t.Assert(!fs.Exists(outDir))
+	t.Assert(!fs.Exists(tmpDir + "/escape.txt"))
 }
