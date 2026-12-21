@@ -7,19 +7,23 @@ Pure-Lin ZIP archive reader and writer library for the [Lin](https://github.com/
 ## Features / 核心特性
 
 - **Store & Deflate**: Full support for compression method `0` (Store) and method `8` (RFC 1951 Deflate).
-  - Supports inflating stored (`BTYPE=0`), fixed Huffman (`BTYPE=1`), and dynamic Huffman (`BTYPE=2`) blocks.
-  - Compresses with LZ77 hash-chain matching + fixed Huffman coding, automatically falling back to stored blocks on incompressible data.
+  - Delegates raw DEFLATE compression/decompression and IEEE 802.3 CRC-32 to the pure-Lin `lin-community/gzip` codec via thin wrappers (`Deflate`, `Inflate`, `InflateWithLimit`, `Crc32Bytes`).
+  - Supports inflating stored (`BTYPE=0`), fixed Huffman (`BTYPE=1`), and dynamic Huffman (`BTYPE=2`) blocks, with bounded output enforced incrementally against decompression bombs.
 - **Archive Reading**: Parses End of Central Directory (EOCD), Central Directory File Headers, Local File Headers, entry metadata, and verifies uncompressed size and IEEE 802.3 CRC-32 checksums.
 - **Safe Extraction (Zip Slip Protection)**: Validates all entry paths before touching the filesystem, rejecting empty paths, null bytes, control characters, absolute paths (`/` or `\`), Windows drive prefixes (`C:`), colons, `..` traversal components, Windows trailing spaces/dots, reserved device names (`CON`, `NUL`, `COM1..9`, `LPT1..9`, ...), and symbolic-link entries. Local-file-header names, CRCs, and sizes are cross-checked against the Central Directory.
 - **Decompression Bomb Limits**: `Inflate`, `ReadEntry`, and `ExtractTo` default to a 256 MiB per-entry uncompressed cap; use `InflateWithLimit` / `ReadEntryWithLimit` for custom limits. Writer APIs return errors instead of truncating names over 65535 bytes or offsets/sizes over 32 bits.
 - **Archive Writing**: Builds valid ZIP archives in memory or directly to disk with Store/Deflate entries, directory entries, UTF-8 filename flags, CRC-32, Central Directory, and EOCD comments.
-- **Zero External Dependencies**: Self-contained pure-Lin implementation.
+- **Pure-Lin Boundary**: No FFI, no native libraries; all dependencies are pure-Lin packages (see [Dependencies](#dependencies--依赖)).
 
-### Note on DEFLATE Implementation / 关于 DEFLATE 实现的说明
+## Dependencies / 依赖
 
-`zip` initially attempted to depend on `lin-community/gzip` via `lin.toml`, but package fetching (`lin add` / `lin fetch`) failed in the build environment due to filesystem permission errors when cloning/writing into `.lin/deps` (`error[PKG003]` / `error[PKG005]`). Therefore, `zip` embeds a clean, zero-dependency pure-Lin RFC 1951 DEFLATE codec (`src/deflate.lin`) directly inside the package.
+| Package | Version | Purpose |
+| :--- | :--- | :--- |
+| `lin-community/gzip` | `0.2.0` | Pure-Lin RFC 1951 DEFLATE codec and IEEE 802.3 CRC-32 (bounded decompression APIs + `Crc32Bytes`) |
 
-`zip` 最初尝试通过 `lin.toml` 依赖 `lin-community/gzip`，但在当前构建环境中 `lin add` / `lin fetch` 在拉取索引与检出 `.lin/deps` 时遇到权限错误（`error[PKG003]` / `error[PKG005]`）。因此 `zip` 内置了零外部依赖的纯 Lin RFC 1951 DEFLATE 编解码器（`src/deflate.lin`）。
+`zip` used to embed its own DEFLATE/CRC-32 code (`src/deflate.lin`, `src/crc32.lin`). Since `0.1.1` those duplicates are removed and the codec is reused from the published pure-Lin `lin-community/gzip` package; `zip` remains pure with no FFI or path dependencies.
+
+`zip` 过去内置了 DEFLATE/CRC-32 实现（`src/deflate.lin`、`src/crc32.lin`）。自 `0.1.1` 起删除这些重复代码，改为复用已发布的纯 Lin 包 `lin-community/gzip`；`zip` 仍保持纯 Lin（无 FFI、无 path 依赖）。
 
 ## Installation / 安装
 
@@ -92,7 +96,7 @@ pub fun Main() -> I64 {
 - `Archive`: `Open`, `OpenFile`, `Entries`, `EntryNames`, `Comment`, `Find`, `ReadEntry`, `ReadEntryWithLimit`, `Read`, `ReadText`, `ExtractTo`.
 - `Entry`: `name`, `method`, `crc32`, `compressedSize`, `uncompressedSize`, `modTime`, `modDate`, `flags`, `externalAttr`, `localHeaderOffset`, `comment`, `IsDir`, `MethodName`.
 - `ValidateEntryName`, `SafeExtractPath`: Zip Slip / path traversal validators.
-- `Deflate`, `Inflate`, `InflateWithLimit`, `Crc32Bytes`, `BytesToString`, `StringToBytes`: Low-level helpers.
+- `Deflate`, `Inflate`, `InflateWithLimit`, `Crc32Bytes`, `BytesToString`, `StringToBytes`: Low-level helpers (DEFLATE/CRC wrappers delegate to `lin-community/gzip`; negative inflate limits return `InvalidFormat`, over-limit output maps to `SizeMismatch`, other stream errors map to `CorruptDeflate`).
 - `ZipError`, `ZipErrorKind`: Structured error reporting (`InvalidFormat`, `UnsupportedMethod`, `CrcMismatch`, `SizeMismatch`, `CorruptDeflate`, `UnsafePath`, `EntryNotFound`, `IoError`).
 
 ## Development / 开发与测试

@@ -8,3 +8,4 @@ description_zh = "纯 Lin 实现的 ZIP 归档读写库，支持 Store 与 Defla
 license = "Apache-2.0"
 
 [dependencies]
+"lin-community/gzip" = "0.2.0"

@@ -2,6 +2,7 @@
 
 import std.fs
 import std.path
+import gzip
 
 /// ZIP compression method: Store (no compression).
 pub const METHOD_STORE: U16 = 0 as U16
@@ -17,6 +18,9 @@ const VERSION_NEEDED_STORE: U16 = 10 as U16
 const VERSION_NEEDED_DEFLATE: U16 = 20 as U16
 const VERSION_MADE_BY: U16 = 20 as U16
 const ZIP_U32_MAX: I64 = 4294967295
+
+/// Default cap (256 MiB) on inflated output bytes to bound decompression bombs.
+pub const DEFAULT_MAX_INFLATE_BYTES: I64 = gzip.DEFAULT_MAX_OUTPUT_BYTES
 
 /// Default cap on each entry's declared uncompressed size (256 MiB).
 pub const DEFAULT_MAX_ENTRY_BYTES: I64 = DEFAULT_MAX_INFLATE_BYTES
@@ -126,6 +130,40 @@ fun AppendStringBytes(out: List[U8], s: String) {
 		out.Push(s.ByteAt(i))
 		i += 1
 	}
+}
+
+fun MapDeflateError(message: String) -> ZipError {
+	if message == "gzip: decompressed output exceeds configured limit" {
+		return ZipError.New(.SizeMismatch, "zip: inflated output exceeds configured size limit")
+	}
+	ZipError.New(.CorruptDeflate, "zip: corrupt deflate stream: " + message)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE byte stream, rejecting output larger than `maxOutput` bytes.
+pub fun InflateWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! ZipError {
+	if maxOutput < 0 {
+		return .Err(ZipError.New(.InvalidFormat, "zip: inflate output limit cannot be negative"))
+	}
+	let out = match gzip.DeflateDecompressWithLimit(data, maxOutput) {
+		.Ok(b) => b
+		.Err(message) => return .Err(MapDeflateError(message))
+	}
+	.Ok(out)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE byte stream with the default 256 MiB output limit.
+pub fun Inflate(data: List[U8]) -> List[U8] ! ZipError {
+	InflateWithLimit(data, DEFAULT_MAX_INFLATE_BYTES)
+}
+
+/// Compresses `data` into a raw RFC 1951 DEFLATE byte stream.
+pub fun Deflate(data: List[U8]) -> List[U8] {
+	gzip.DeflateCompress(data)
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum of `data`.
+pub fun Crc32Bytes(data: List[U8]) -> U32 {
+	gzip.Crc32Bytes(data)
 }
 
 /// Metadata for a single entry parsed from a ZIP archive's Central Directory.
