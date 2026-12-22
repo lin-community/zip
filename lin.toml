@@ -1,6 +1,6 @@
 [package]
 name = "zip"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin ZIP archive reader and writer with Store and Deflate support."

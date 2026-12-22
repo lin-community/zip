@@ -31,7 +31,7 @@ Add `lin-community/zip` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/zip" = "0.1.1"
+"lin-community/zip" = "0.1.2"
 ```
 
 Then fetch and build:
