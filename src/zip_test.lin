@@ -101,7 +101,6 @@ fun TestStoreRoundTrip(t: ^testing.Test) {
 	AssertOk(t, w.AddStore("bin/all_bytes.bin", allBytes))
 
 	let archiveBytes = match w.Finish() {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Finish failed: " + e.ToString())
@@ -110,7 +109,6 @@ fun TestStoreRoundTrip(t: ^testing.Test) {
 	}
 
 	let arch = match Archive.Open(archiveBytes) {
-
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("Open failed: " + e.ToString())
@@ -119,7 +117,6 @@ fun TestStoreRoundTrip(t: ^testing.Test) {
 	}
 
 	let hello = match arch.ReadText("hello.txt") {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("ReadText failed: " + e.ToString())
@@ -130,7 +127,6 @@ fun TestStoreRoundTrip(t: ^testing.Test) {
 	t.Equal(hello, "Hello, Lin ZIP!")
 
 	let empty = match arch.Read("empty.bin") {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Read empty failed: " + e.ToString())
@@ -141,7 +137,6 @@ fun TestStoreRoundTrip(t: ^testing.Test) {
 	t.Equal(empty.Len(), 0)
 
 	let gotAll = match arch.Read("bin/all_bytes.bin") {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Read all_bytes failed: " + e.ToString())
@@ -187,7 +182,6 @@ fun TestDeflateRoundTrip(t: ^testing.Test) {
 	AssertOk(t, w.AddDeflate("empty.txt", []))
 
 	let zipBytes = match w.Finish() {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Finish failed: " + e.ToString())
@@ -196,7 +190,6 @@ fun TestDeflateRoundTrip(t: ^testing.Test) {
 	}
 
 	let arch = match Archive.Open(zipBytes) {
-
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("Open failed: " + e.ToString())
@@ -220,7 +213,6 @@ fun TestDeflateRoundTrip(t: ^testing.Test) {
 	}
 
 	let gotRep = match arch.ReadText("text.txt") {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("ReadText text.txt failed: " + e.ToString())
@@ -231,7 +223,6 @@ fun TestDeflateRoundTrip(t: ^testing.Test) {
 	t.Equal(gotRep, repetitive)
 
 	let gotRle = match arch.Read("rle.bin") {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Read rle.bin failed: " + e.ToString())
@@ -242,7 +233,6 @@ fun TestDeflateRoundTrip(t: ^testing.Test) {
 	t.Assert(BytesEqual(gotRle, rle))
 
 	let gotNoisy = match arch.Read("noisy.bin") {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Read noisy.bin failed: " + e.ToString())
@@ -253,7 +243,6 @@ fun TestDeflateRoundTrip(t: ^testing.Test) {
 	t.Assert(BytesEqual(gotNoisy, noisy))
 
 	let gotEmpty = match arch.Read("empty.txt") {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Read empty.txt failed: " + e.ToString())
@@ -310,7 +299,6 @@ fun TestDirectoryListingAndMetadata(t: ^testing.Test) {
 	AssertOk(t, w.AddText("src/main.lin", "pub fun Main() -> I64 { 0 }\n", METHOD_DEFLATE))
 
 	let zipBytes = match w.Finish() {
-
 		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("Finish failed: " + e.ToString())
@@ -319,7 +307,6 @@ fun TestDirectoryListingAndMetadata(t: ^testing.Test) {
 	}
 
 	let arch = match Archive.Open(zipBytes) {
-
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("Open failed: " + e.ToString())
@@ -360,7 +347,6 @@ fun TestCrcMismatchDetection(t: ^testing.Test) {
 	zipBytes.Set(payloadPos, zipBytes[payloadPos] ^ 0xFF as U8)
 
 	let arch = match Archive.Open(zipBytes) {
-
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("Open failed: " + e.ToString())
@@ -438,7 +424,6 @@ fun TestFileWriteAndSafeExtract(t: ^testing.Test) {
 	AssertOk(t, w.WriteToFile(zipPath))
 
 	let arch = match Archive.OpenFile(zipPath) {
-
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("OpenFile failed: " + e.ToString())
@@ -447,7 +432,6 @@ fun TestFileWriteAndSafeExtract(t: ^testing.Test) {
 	}
 
 	let extracted = match arch.ExtractTo(outDir) {
-
 		.Ok(list) => list
 		.Err(e) => {
 			t.Fail("ExtractTo failed: " + e.ToString())
@@ -457,7 +441,7 @@ fun TestFileWriteAndSafeExtract(t: ^testing.Test) {
 
 	t.Equal(extracted.Len(), 3)
 
-	t.Assert(fs.IsDirectory(outDir + "/nested"))
+	t.Assert(fs.IsDir(outDir + "/nested"))
 	let gotA = match fs.ReadText(outDir + "/nested/a.txt") {
 		.Ok(s) => s
 		.Err(e) => {
@@ -468,7 +452,6 @@ fun TestFileWriteAndSafeExtract(t: ^testing.Test) {
 	t.Equal(gotA, "Stored content")
 
 	let gotB = match fs.ReadText(outDir + "/nested/b.txt") {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("ReadText b.txt failed: " + e.ToString())

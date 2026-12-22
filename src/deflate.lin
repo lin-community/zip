@@ -473,7 +473,7 @@ fun DeflateStored(data: List[U8]) -> List[U8] {
 			chunk = 65535
 		}
 		let isFinal = pos + chunk >= n
-		out.Push(if isFinal { 1 } else { 0 } as U8)
+		out.Push((if isFinal { 1 } else { 0 }) as U8)
 		out.Push((chunk & 0xFF) as U8)
 		out.Push((chunk >> 8 & 0xFF) as U8)
 		let nlen = chunk ^ 0xFFFF
