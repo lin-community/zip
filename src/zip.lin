@@ -520,7 +520,7 @@ def Archive {
 					return .Err(ZipError.New(.SizeMismatch, "zip: extracted bytes exceed configured total uncompressed size limit"))
 				}
 				totalActual += data.Len()
-				match fs.WriteBytes(targetPath, data) {
+				match fs.WriteBytes(targetPath, data.AsSlice()) {
 					.Ok(_) => {}
 					.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to write extracted file: " + e.ToString()))
 				}
@@ -777,7 +777,7 @@ def Writer {
 
 	pub fun WriteToFile(self, filePath: String) -> Unit ! ZipError {
 		let bytes = try self.Finish()
-		match fs.WriteBytes(filePath, bytes) {
+		match fs.WriteBytes(filePath, bytes.AsSlice()) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(ZipError.New(.IoError, "zip: failed to write archive file: " + e.ToString()))
 		}

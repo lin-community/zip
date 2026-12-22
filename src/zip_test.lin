@@ -514,7 +514,7 @@ fun TestFileWriteAndSafeExtract(t: ^testing.Test) {
 
 	t.Equal(extracted.Len(), 3)
 
-	t.Assert(fs.IsDirectory(outDir + "/nested"))
+	t.Assert(fs.IsDir(outDir + "/nested"))
 	let gotA = match fs.ReadText(outDir + "/nested/a.txt") {
 		.Ok(s) => s
 		.Err(e) => {
