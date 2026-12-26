@@ -4,6 +4,48 @@ fun IsAsciiAlpha(b: U8) -> Bool {
 	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z'
 }
 
+fun AsciiUpper(b: U8) -> U8 {
+	if b >= b'a' && b <= b'z' { return (b as I64 - 32) as U8 }
+	b
+}
+
+fun SegmentEqualsIgnoreCase(seg: String, len: I64, lit: String) -> Bool {
+	if len != lit.Len() { return false }
+	var i: I64 = 0
+	for i < len {
+		if AsciiUpper(seg.ByteAt(i)) != AsciiUpper(lit.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+/// Returns `true` for Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`),
+/// including forms with an extension/trailing spaces that Win32 still normalizes to the device name.
+fun IsWindowsReservedName(seg: String) -> Bool {
+	var stemLen = seg.Len()
+	var i: I64 = 0
+	for i < seg.Len() {
+		if seg.ByteAt(i) == b'.' {
+			stemLen = i
+			break
+		}
+		i += 1
+	}
+	for stemLen > 0 && seg.ByteAt(stemLen - 1) == b' ' {
+		stemLen -= 1
+	}
+	if stemLen == 3 {
+		return SegmentEqualsIgnoreCase(seg, stemLen, "CON") || SegmentEqualsIgnoreCase(seg, stemLen, "PRN") || SegmentEqualsIgnoreCase(seg, stemLen, "AUX") || SegmentEqualsIgnoreCase(seg, stemLen, "NUL")
+	}
+	if stemLen == 4 {
+		if SegmentEqualsIgnoreCase(seg.Slice(0, 3), 3, "COM") || SegmentEqualsIgnoreCase(seg.Slice(0, 3), 3, "LPT") {
+			let d = seg.ByteAt(3)
+			return d >= b'1' && d <= b'9'
+		}
+	}
+	false
+}
+
 /// Validates a ZIP entry path and returns a clean relative path using `/` separators.
 ///
 /// Rejects empty paths, null bytes, control characters, absolute paths (leading `/` or `\`),
@@ -56,6 +98,13 @@ pub fun ValidateEntryName(name: String) -> String ! ZipError {
 					return .Err(ZipError.New(.UnsafePath, "zip: colon not allowed in path component: " + name))
 				}
 				if seg != "." {
+					let last = seg.ByteAt(seg.Len() - 1)
+					if last == b' ' || last == b'.' {
+						return .Err(ZipError.New(.UnsafePath, "zip: path component has trailing space or dot: " + name))
+					}
+					if IsWindowsReservedName(seg) {
+						return .Err(ZipError.New(.UnsafePath, "zip: reserved Windows device name not allowed: " + name))
+					}
 					segments.Push(seg)
 				}
 			}
