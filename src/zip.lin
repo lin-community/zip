@@ -72,12 +72,14 @@ pub fun StringToBytes(s: String) -> List[U8] {
 	out
 }
 
+@NoGC
 fun ReadU16LE(data: List[U8], off: I64) -> U16 {
 	let b0 = data[off] as U16
 	let b1 = data[off + 1] as U16
 	b0 | (b1 << 8)
 }
 
+@NoGC
 fun ReadU32LE(data: List[U8], off: I64) -> U32 {
 	let b0 = data[off] as U32
 	let b1 = data[off + 1] as U32
@@ -118,11 +120,11 @@ fun AppendStringBytes(out: List[U8], s: String) {
 	out.AppendSlice(s.Bytes())
 }
 
-fun MapDeflateError(message: String) -> ZipError {
-	if message == "gzip: decompressed output exceeds configured limit" {
+fun MapDeflateError(err: gzip.GzipError) -> ZipError {
+	if err.kind == .LimitExceeded {
 		return ZipError.New(.SizeMismatch, "zip: inflated output exceeds configured size limit")
 	}
-	ZipError.New(.CorruptDeflate, "zip: corrupt deflate stream: " + message)
+	ZipError.New(.CorruptDeflate, "zip: corrupt deflate stream: " + err.ToString())
 }
 
 /// Decompresses a raw RFC 1951 DEFLATE byte stream, rejecting output larger than `maxOutput` bytes.
@@ -132,7 +134,7 @@ pub fun InflateWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! ZipError 
 	}
 	let out = match gzip.DeflateDecompressWithLimit(data, maxOutput) {
 		.Ok(b) => b
-		.Err(message) => return .Err(MapDeflateError(message))
+		.Err(err) => return .Err(MapDeflateError(err))
 	}
 	.Ok(out)
 }
@@ -399,8 +401,7 @@ def Archive {
 		if dataOff < 0 || dataOff > self.data.Len() {
 			return .Err(ZipError.New(.InvalidFormat, "zip: local header name/extra out of bounds"))
 		}
-		let localName = SliceString(self.data, nameStart, localNameLen)
-		if localName != entry.name {
+		if self.data[nameStart..nameStart + localNameLen] != entry.name.Bytes() {
 			return .Err(ZipError.New(.InvalidFormat, "zip: local header filename mismatch"))
 		}
 		// Bit 3 signals a trailing data descriptor; local CRC/size fields are only authoritative otherwise.

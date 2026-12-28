@@ -1,9 +1,11 @@
 //! Safe ZIP entry path validation to prevent Zip Slip and path traversal attacks.
 
+@NoGC
 fun IsAsciiAlpha(b: U8) -> Bool {
 	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
 }
 
+@NoGC
 fun AsciiUpper(b: U8) -> U8 {
 	if b >= b'a' && b <= b'z' {
 		return (b as I64 - 32) as U8
@@ -11,6 +13,7 @@ fun AsciiUpper(b: U8) -> U8 {
 	b
 }
 
+@NoGC
 fun SegmentEqualsIgnoreCase(seg: String, len: I64, lit: String) -> Bool {
 	if len != lit.Len() {
 		return false

@@ -1,0 +1,102 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeZipBenchFiles(fileCount: I64, fileSize: I64) -> List[struct(String, List[U8])] {
+	let files: List[struct(String, List[U8])] = List[struct(String, List[U8])].WithCapacity(fileCount)
+	var i: I64 = 0
+	for i < fileCount {
+		let data = List[U8].WithCapacity(fileSize)
+		var j: I64 = 0
+		for j < fileSize {
+			data.Push(((i * 31 + j) % 64 + 32) as U8)
+			j += 1
+		}
+		files.Push(.("dir/file_" + i.ToString() + ".txt", data))
+		i += 1
+	}
+	files
+}
+
+fun WriteZipBenchArchive(files: List[struct(String, List[U8])], method: U16) -> List[U8] ! ZipError {
+	var w = Writer.New()
+	var i: I64 = 0
+	for i < files.Len() {
+		let entry = files[i]
+		try w.AddBytes(entry.0, entry.1, method)
+		i += 1
+	}
+	w.Finish()
+}
+
+@Bench
+fun BenchZipStoreAndDeflate(b: ^testing.Bench) {
+	let files = MakeZipBenchFiles(16, 4096)
+	let totalBytes: I64 = 16 * 4096
+	let stored = match WriteZipBenchArchive(files, METHOD_STORE) {
+		.Ok(z) => z
+		.Err(_) => return
+	}
+	let deflated = match WriteZipBenchArchive(files, METHOD_DEFLATE) {
+		.Ok(z) => z
+		.Err(_) => return
+	}
+
+	b.Run("store_write_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match WriteZipBenchArchive(files, METHOD_STORE) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		}
+	})
+
+	b.Run("store_read_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match Archive.Open(stored) {
+				.Ok(arch) => {
+					var total: I64 = 0
+					for e in arch.Entries() {
+						match arch.ReadEntry(e) {
+							.Ok(buf) => total += buf.Len()
+							.Err(_) => {}
+						}
+					}
+					sb.Keep(total)
+				}
+				.Err(_) => {}
+			}
+		}
+	})
+
+	b.Run("deflate_write_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match WriteZipBenchArchive(files, METHOD_DEFLATE) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		}
+	})
+
+	b.Run("deflate_read_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match Archive.Open(deflated) {
+				.Ok(arch) => {
+					var total: I64 = 0
+					for e in arch.Entries() {
+						match arch.ReadEntry(e) {
+							.Ok(buf) => total += buf.Len()
+							.Err(_) => {}
+						}
+					}
+					sb.Keep(total)
+				}
+				.Err(_) => {}
+			}
+		}
+	})
+}
