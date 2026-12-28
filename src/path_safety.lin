@@ -1,19 +1,25 @@
 //! Safe ZIP entry path validation to prevent Zip Slip and path traversal attacks.
 
 fun IsAsciiAlpha(b: U8) -> Bool {
-	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z'
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
 }
 
 fun AsciiUpper(b: U8) -> U8 {
-	if b >= b'a' && b <= b'z' { return (b as I64 - 32) as U8 }
+	if b >= b'a' && b <= b'z' {
+		return (b as I64 - 32) as U8
+	}
 	b
 }
 
 fun SegmentEqualsIgnoreCase(seg: String, len: I64, lit: String) -> Bool {
-	if len != lit.Len() { return false }
+	if len != lit.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < len {
-		if AsciiUpper(seg.ByteAt(i)) != AsciiUpper(lit.ByteAt(i)) { return false }
+		if AsciiUpper(seg.ByteAt(i)) != AsciiUpper(lit.ByteAt(i)) {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -35,7 +41,10 @@ fun IsWindowsReservedName(seg: String) -> Bool {
 		stemLen -= 1
 	}
 	if stemLen == 3 {
-		return SegmentEqualsIgnoreCase(seg, stemLen, "CON") || SegmentEqualsIgnoreCase(seg, stemLen, "PRN") || SegmentEqualsIgnoreCase(seg, stemLen, "AUX") || SegmentEqualsIgnoreCase(seg, stemLen, "NUL")
+		return SegmentEqualsIgnoreCase(seg, stemLen, "CON") ||
+			SegmentEqualsIgnoreCase(seg, stemLen, "PRN") ||
+			SegmentEqualsIgnoreCase(seg, stemLen, "AUX") ||
+			SegmentEqualsIgnoreCase(seg, stemLen, "NUL")
 	}
 	if stemLen == 4 {
 		if SegmentEqualsIgnoreCase(seg.Slice(0, 3), 3, "COM") || SegmentEqualsIgnoreCase(seg.Slice(0, 3), 3, "LPT") {
@@ -52,7 +61,9 @@ fun IsWindowsReservedName(seg: String) -> Bool {
 /// Windows drive prefixes (such as `C:`), and any `..` traversal component.
 pub fun ValidateEntryName(name: String) -> String ! ZipError {
 	let n = name.Len()
-	if n == 0 { return .Err(ZipError.New(.UnsafePath, "zip: empty entry name")) }
+	if n == 0 {
+		return .Err(ZipError.New(.UnsafePath, "zip: empty entry name"))
+	}
 
 	// Reject leading path separators (absolute or UNC paths).
 	let first = name.ByteAt(0)
@@ -139,7 +150,9 @@ pub fun SafeExtractPath(destDir: String, entryName: String) -> String ! ZipError
 	if trimmed.EndsWith("/") {
 		trimmed = trimmed.Slice(0, trimmed.Len() - 1)
 	}
-	if destDir == "" || destDir == "." { return .Ok(trimmed) }
+	if destDir == "" || destDir == "." {
+		return .Ok(trimmed)
+	}
 	var base = destDir
 	for base.Len() > 1 && (base.ByteAt(base.Len() - 1) == b'/' || base.ByteAt(base.Len() - 1) == b'\\') {
 		base = base.Slice(0, base.Len() - 1)

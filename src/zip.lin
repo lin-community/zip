@@ -75,7 +75,7 @@ pub fun StringToBytes(s: String) -> List[U8] {
 fun ReadU16LE(data: List[U8], off: I64) -> U16 {
 	let b0 = data[off] as U16
 	let b1 = data[off + 1] as U16
-	b0 | b1 << 8
+	b0 | (b1 << 8)
 }
 
 fun ReadU32LE(data: List[U8], off: I64) -> U32 {
@@ -83,28 +83,32 @@ fun ReadU32LE(data: List[U8], off: I64) -> U32 {
 	let b1 = data[off + 1] as U32
 	let b2 = data[off + 2] as U32
 	let b3 = data[off + 3] as U32
-	b0 | b1 << 8 | b2 << 16 | b3 << 24
+	b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
 fun WriteU16LE(out: List[U8], v: U16) {
-	out.Push((v & 0xFF as U16) as U8)
-	out.Push((v >> 8 & 0xFF as U16) as U8)
+	out.Push((v & (0xFF as U16)) as U8)
+	out.Push(((v >> 8) & (0xFF as U16)) as U8)
 }
 
 fun WriteU32LE(out: List[U8], v: U32) {
-	out.Push((v & 0xFF as U32) as U8)
-	out.Push((v >> 8 & 0xFF as U32) as U8)
-	out.Push((v >> 16 & 0xFF as U32) as U8)
-	out.Push((v >> 24 & 0xFF as U32) as U8)
+	out.Push((v & (0xFF as U32)) as U8)
+	out.Push(((v >> 8) & (0xFF as U32)) as U8)
+	out.Push(((v >> 16) & (0xFF as U32)) as U8)
+	out.Push(((v >> 24) & (0xFF as U32)) as U8)
 }
 
 fun SliceString(data: List[U8], off: I64, len: I64) -> String {
-	if len <= 0 { return "" }
+	if len <= 0 {
+		return ""
+	}
 	String.FromBytes(data[off..off + len])
 }
 
 fun SliceBytes(data: List[U8], off: I64, len: I64) -> List[U8] {
-	if len <= 0 { return List[U8].New() }
+	if len <= 0 {
+		return List[U8].New()
+	}
 	let out = List[U8].WithCapacity(len)
 	out.AppendSlice(data[off..off + len])
 	out
@@ -171,14 +175,18 @@ def Entry {
 
 	/// Returns `true` if the Unix external attributes mark this entry as a symbolic link.
 	pub fun IsSymlink(self) -> Bool {
-		self.externalAttr >> 16 & 0xF000 as U32 == 0xA000 as U32
+		((self.externalAttr >> 16) & (0xF000 as U32)) == 0xA000 as U32
 	}
 
 	/// Returns a human-readable compression method name (`"store"`, `"deflate"`, or `"unknown"`).
 
 	pub fun MethodName(self) -> String {
-		if self.method == METHOD_STORE { return "store" }
-		if self.method == METHOD_DEFLATE { return "deflate" }
+		if self.method == METHOD_STORE {
+			return "store"
+		}
+		if self.method == METHOD_DEFLATE {
+			return "deflate"
+		}
 		"unknown"
 	}
 }
@@ -191,7 +199,9 @@ pub struct Archive {
 }
 
 fun EntryListCapacity(totalEntries: I64, cdSize: I64) -> I64 {
-	if totalEntries <= 0 || cdSize <= 0 { return 0 }
+	if totalEntries <= 0 || cdSize <= 0 {
+		return 0
+	}
 	let maxBySize = cdSize / 46
 	if totalEntries < maxBySize {
 		totalEntries
@@ -213,7 +223,9 @@ fun FindEocdOffset(data: List[U8]) -> I64 ! ZipError {
 	for pos >= minOff {
 		if ReadU32LE(data, pos) == SIG_EOCD {
 			let commentLen = ReadU16LE(data, pos + 20) as I64
-			if pos + 22 + commentLen == n { return .Ok(pos) }
+			if pos + 22 + commentLen == n {
+				return .Ok(pos)
+			}
 		}
 		pos -= 1
 	}
@@ -345,7 +357,9 @@ def Archive {
 	pub fun Find(self, name: String) -> ?Entry {
 		var i: I64 = 0
 		for i < self.entries.Len() {
-			if self.entries[i].name == name { return .Some(self.entries[i]) }
+			if self.entries[i].name == name {
+				return .Some(self.entries[i])
+			}
 			i += 1
 		}
 		.None
@@ -390,7 +404,7 @@ def Archive {
 			return .Err(ZipError.New(.InvalidFormat, "zip: local header filename mismatch"))
 		}
 		// Bit 3 signals a trailing data descriptor; local CRC/size fields are only authoritative otherwise.
-		if entry.flags & 0x0008 as U16 == 0 as U16 {
+		if (entry.flags & (0x0008 as U16)) == 0 as U16 {
 			let localCrc = ReadU32LE(self.data, lfhOff + 14)
 			let localCompSize = ReadU32LE(self.data, lfhOff + 18)
 			let localUncompSize = ReadU32LE(self.data, lfhOff + 22)
@@ -463,7 +477,12 @@ def Archive {
 	/// are validated before any filesystem writes; actual extracted bytes are also accumulated
 	/// against `maxTotalBytes` as a defense-in-depth check.
 
-	pub fun ExtractToWithLimits(self, destDir: String, maxEntryBytes: I64, maxTotalBytes: I64) -> List[String] ! ZipError {
+	pub fun ExtractToWithLimits(
+		self,
+		destDir: String,
+		maxEntryBytes: I64,
+		maxTotalBytes: I64,
+	) -> List[String] ! ZipError {
 		if maxEntryBytes < 0 || maxTotalBytes < 0 {
 			return .Err(ZipError.New(.InvalidFormat, "zip: extraction size limit cannot be negative"))
 		}
@@ -591,13 +610,21 @@ def Writer {
 		try ValidateU32Size(data.Len(), "entry uncompressed size")
 
 		let crc = Crc32Bytes(data)
-		let payload = if method == METHOD_DEFLATE { Deflate(data) } else { data }
+		let payload = if method == METHOD_DEFLATE {
+			Deflate(data)
+		} else {
+			data
+		}
 		try ValidateU32Size(payload.Len(), "entry compressed size")
 		let localOffI64 = self.buf.Len()
 		try ValidateU32Size(localOffI64, "local header offset")
 
 		let localOff = localOffI64 as U32
-		let versionNeeded = if method == METHOD_DEFLATE { VERSION_NEEDED_DEFLATE } else { VERSION_NEEDED_STORE }
+		let versionNeeded = if method == METHOD_DEFLATE {
+			VERSION_NEEDED_DEFLATE
+		} else {
+			VERSION_NEEDED_STORE
+		}
 		let compSize = payload.Len() as U32
 		let uncompSize = data.Len() as U32
 
@@ -730,7 +757,11 @@ def Writer {
 			try ValidateU32Size(e.compressedSize as I64, "entry compressed size")
 			try ValidateU32Size(e.uncompressedSize as I64, "entry uncompressed size")
 			try ValidateU32Size(e.localHeaderOffset as I64, "local header offset")
-			let versionNeeded = if e.method == METHOD_DEFLATE { VERSION_NEEDED_DEFLATE } else { VERSION_NEEDED_STORE }
+			let versionNeeded = if e.method == METHOD_DEFLATE {
+				VERSION_NEEDED_DEFLATE
+			} else {
+				VERSION_NEEDED_STORE
+			}
 
 			// Central Directory File Header (46 bytes + name)
 			WriteU32LE(out, SIG_CENTRAL_DIR)
