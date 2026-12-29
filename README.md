@@ -14,6 +14,7 @@ Pure-Lin ZIP/ZIP64 archive reader, writer, and streaming Data Descriptor writer 
 - **Archive Reading**: Parses EOCD, ZIP64 EOCD/Locator, Central Directory File Headers, Local File Headers, trailing Data Descriptors, entry metadata (32-bit and 64-bit), and verifies uncompressed size and IEEE 802.3 CRC-32 checksums.
 - **Safe Extraction & Zip-Bomb Protection**: Validates all entry paths before touching the filesystem (rejecting empty paths, NUL/control bytes including `0x7F`, absolute/UNC paths, Windows drive prefixes, colons, `..` traversal, Windows trailing spaces/dots, reserved device names, and symlinks) and enforces configurable `SecurityLimits` (`maxEntries`, `maxEntryBytes`, `maxTotalBytes`, `maxCompressionRatio`, `minRatioCheckBytes`, `allowSymlinks`) via `Archive.OpenWithLimits`, `ReadEntrySecure`, `ExtractToSecure`, and `ValidateCompressionRatio`.
 - **Pure-Lin Boundary**: No FFI, no `unsafe`, no native libraries; all dependencies are pure-Lin packages (see [Dependencies](#dependencies)).
+- **Cross-Target Support**: Filesystem helpers (`Archive.OpenFile`, `ExtractTo`, `ExtractToWithLimits`, `ExtractToSecure`, `Writer.WriteToFile`, and `ZipStreamWriter.WriteToFile`) live in `zip_fs.lin` behind `@file:When(BuildTarget.HAS_FS)`, so all in-memory archive, streaming, ZIP64, and validation APIs compile cleanly on targets without a filesystem such as `js-none`.
 
 ## Dependencies
 

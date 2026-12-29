@@ -14,6 +14,7 @@
 - **归档读取**：解析 EOCD、ZIP64 EOCD/Locator、中央目录文件头、本地文件头、尾部数据描述符与条目元数据（32/64 位），并校验解压尺寸与 IEEE 802.3 CRC-32。
 - **安全解包与压缩炸弹防护**：落盘前严格校验条目路径（拒绝空路径、NUL/控制字节含 `0x7F`、绝对/UNC 路径、Windows 盘符前缀、冒号、`..` 穿越、Windows 尾随空格/点、保留设备名与符号链接），并通过 `SecurityLimits`（`maxEntries`、`maxEntryBytes`、`maxTotalBytes`、`maxCompressionRatio`、`minRatioCheckBytes`、`allowSymlinks`）配合 `Archive.OpenWithLimits`、`ReadEntrySecure`、`ExtractToSecure` 与 `ValidateCompressionRatio` 防护压缩炸弹。
 - **纯 Lin 边界**：零 FFI、零 `unsafe`、零原生动态库依赖。
+- **跨目标支持**：文件系统辅助 API（`Archive.OpenFile`、`ExtractTo`、`ExtractToWithLimits`、`ExtractToSecure`、`Writer.WriteToFile` 与 `ZipStreamWriter.WriteToFile`）位于受 `@file:When(BuildTarget.HAS_FS)` 保护的 `zip_fs.lin` 中，因此所有内存归档、流式写入、ZIP64 与校验 API 均可直接在 `js-none` 等无文件系统目标上编译。
 
 ## 依赖
 
