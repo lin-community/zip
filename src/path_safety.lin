@@ -58,11 +58,106 @@ fun IsWindowsReservedName(seg: String) -> Bool {
 	false
 }
 
+/// Returns `true` if `seg = name[start..end)` is a Windows reserved device name.
+@NoGC
+fun IsWindowsReservedRange(name: String, start: I64, end: I64) -> Bool {
+	var stemEnd = end
+	var i = start
+	for i < end {
+		if name.ByteAt(i) == b'.' {
+			stemEnd = i
+			break
+		}
+		i += 1
+	}
+	for stemEnd > start && name.ByteAt(stemEnd - 1) == b' ' {
+		stemEnd -= 1
+	}
+	let stemLen = stemEnd - start
+	if stemLen == 3 {
+		let b0 = AsciiUpper(name.ByteAt(start))
+		let b1 = AsciiUpper(name.ByteAt(start + 1))
+		let b2 = AsciiUpper(name.ByteAt(start + 2))
+		return (b0 == b'C' && b1 == b'O' && b2 == b'N') || (b0 == b'P' && b1 == b'R' && b2 == b'N') ||
+			(b0 == b'A' && b1 == b'U' && b2 == b'X') || (b0 == b'N' && b1 == b'U' && b2 == b'L')
+	}
+	if stemLen == 4 {
+		let b0 = AsciiUpper(name.ByteAt(start))
+		let b1 = AsciiUpper(name.ByteAt(start + 1))
+		let b2 = AsciiUpper(name.ByteAt(start + 2))
+		let b3 = name.ByteAt(start + 3)
+		if b3 >= b'1' && b3 <= b'9' {
+			return (b0 == b'C' && b1 == b'O' && b2 == b'M') || (b0 == b'L' && b1 == b'P' && b2 == b'T')
+		}
+	}
+	false
+}
+
+/// Zero-alloc `@NoGC` fast check returning `true` iff `name` is already a clean, safe, normalized
+/// relative ZIP path with `/` separators requiring zero rewrites.
+@NoGC
+fun IsCleanNormalizedSafeName(name: String) -> Bool {
+	let n = name.Len()
+	if n == 0 {
+		return false
+	}
+	let first = name.ByteAt(0)
+	if first == b'/' || first == b'\\' {
+		return false
+	}
+	var segStart: I64 = 0
+	var segCount: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		var isSlash = false
+		if !atEnd {
+			let b = name.ByteAt(i)
+			if b < 32u8 || b == 127u8 || b == b'\\' || b == b':' {
+				return false
+			}
+			if b == b'/' {
+				isSlash = true
+			}
+		}
+		if atEnd || isSlash {
+			let segLen = i - segStart
+			if segLen == 0 {
+				// Only a single trailing '/' on a non-empty path is allowed without normalization.
+				if !(atEnd && segCount > 0) {
+					return false
+				}
+			} else {
+				let last = name.ByteAt(i - 1)
+				if last == b' ' || last == b'.' {
+					return false
+				}
+				if segLen == 1 && name.ByteAt(segStart) == b'.' {
+					return false
+				}
+				if segLen == 2 && name.ByteAt(segStart) == b'.' && name.ByteAt(segStart + 1) == b'.' {
+					return false
+				}
+				if IsWindowsReservedRange(name, segStart, i) {
+					return false
+				}
+				segCount += 1
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	segCount > 0
+}
+
 /// Validates a ZIP entry path and returns a clean relative path using `/` separators.
 ///
 /// Rejects empty paths, null bytes, control characters, absolute paths (leading `/` or `\`),
 /// Windows drive prefixes (such as `C:`), and any `..` traversal component.
 pub fun ValidateEntryName(name: String) -> String ! ZipError {
+	if IsCleanNormalizedSafeName(name) {
+		return .Ok(name)
+	}
 	let n = name.Len()
 	if n == 0 {
 		return .Err(ZipError.New(.UnsafePath, "zip: empty entry name"))

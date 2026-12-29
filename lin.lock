@@ -5,17 +5,17 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.1"
-rev = "9db239125ff96bb7919b41f6f989d43e40de14ae"
+rev = "d896b42a9a32ba5d89d87c6d13332b731f5aa4ea"
 pkg = "lin-community/bytes"
-version = "0.3.6"
+version = "0.3.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
-requested = "version:>=0.3.1"
-rev = "9e233c688d51d813725d702b62ec192d27106328"
+requested = "version:>=0.3.3"
+rev = "cffcda8d1865ceff843732486a5ef0bed3b0fa95"
 pkg = "lin-community/gzip"
-version = "0.3.1"
+version = "0.3.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]

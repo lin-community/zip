@@ -52,6 +52,25 @@ fun BenchZipStoreAndDeflate(b: ^testing.Bench) {
 		}
 	})
 
+	b.Run("store_withcap_into_16x4k", (sb: ^testing.Bench) => {
+		let dst = List[U8].WithCapacity(stored.Len() + 256)
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			dst.Clear()
+			var w = Writer.WithCapacity(stored.Len(), files.Len())
+			var i: I64 = 0
+			for i < files.Len() {
+				let entry = files[i]
+				_ = w.AddSlice(entry.0, entry.1.AsSlice(), METHOD_STORE)
+				i += 1
+			}
+			match w.FinishInto(dst) {
+				.Ok(n) => sb.Keep(n)
+				.Err(_) => {}
+			}
+		}
+	})
+
 	b.Run("store_read_16x4k", (sb: ^testing.Bench) => {
 		sb.SetBytes(totalBytes)
 		sb.Iter { =>
@@ -69,6 +88,31 @@ fun BenchZipStoreAndDeflate(b: ^testing.Bench) {
 				.Err(_) => {}
 			}
 		}
+	})
+
+	b.Run("store_read_slice_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match Archive.Open(stored) {
+				.Ok(arch) => {
+					var total: I64 = 0
+					for e in arch.Entries() {
+						match arch.ReadStoredSlice(e) {
+							.Ok(sl) => total += sl.Len()
+							.Err(_) => {}
+						}
+					}
+					sb.Keep(total)
+				}
+				.Err(_) => {}
+			}
+		}
+	})
+
+	b.Run("crc32_slice_64k", (sb: ^testing.Bench) => {
+		let sl = stored.AsSlice()[0..totalBytes]
+		sb.SetBytes(totalBytes)
+		sb.Iter { => sb.Keep(Crc32Slice(sl)) }
 	})
 
 	b.Run("deflate_write_16x4k", (sb: ^testing.Bench) => {

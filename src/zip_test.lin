@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import gzip
 import std.fs
 import std.testing
 
@@ -1456,5 +1457,215 @@ fun TestAdversarialTruncatedAndMalformedZip64Inputs(t: ^testing.Test) {
 	match arch.Read("check.txt") {
 		.Ok(_) => t.Fail("expected CrcMismatch for tampered data descriptor")
 		.Err(e) => t.Assert(e.kind == ZipErrorKind.CrcMismatch)
+	}
+}
+
+@Test
+fun TestCrc32SliceClmulAndFallbackParity(t: ^testing.Test) {
+	// Build a deterministic 4120-byte buffer to test lengths 0..4100 and unaligned offsets (+1, +3, +7).
+	let full = List[U8].WithCapacity(4120)
+	var i: I64 = 0
+	for i < 4120 {
+		full.Push((i * 131 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	let lengths: List[I64] = [
+		0, 1, 7, 8, 15, 16, 31, 63, 64, 65, 79, 80, 95, 96, 127, 128, 129, 255, 1024, 4096, 4097,
+	]
+	let offsets: List[I64] = [0, 1, 3, 7]
+	let fullSlice = full.AsSlice()
+	for off in offsets {
+		for n in lengths {
+			let sub = fullSlice[off..off + n]
+			let got = Crc32Slice(sub)
+			let expected = gzip.Crc32Range(full, off, off + n)
+			t.Equal(got, expected)
+		}
+	}
+	// Multi-chunk incremental update across CLMUL (>= 64 B) and tail (< 64 B) boundaries.
+	var acc = 0xFFFFFFFFu32
+	acc = Crc32UpdateSlice(acc, fullSlice[0..13])
+	acc = Crc32UpdateSlice(acc, fullSlice[13..13 + 257])
+	acc = Crc32UpdateSlice(acc, fullSlice[270..270 + 1000])
+	acc = Crc32UpdateSlice(acc, fullSlice[1270..4097])
+	t.Equal(acc ^ 0xFFFFFFFFu32, gzip.Crc32Range(full, 0, 4097))
+}
+
+@Test
+fun TestSimdEocdScanWithLongAndTrickyComments(t: ^testing.Test) {
+	let commentLens: List[I64] = [0, 1, 15, 16, 17, 63, 64, 257, 2048]
+	for clen in commentLens {
+		var w = Writer.New()
+		AssertOk(t, w.AddText("hello.txt", "eocd test payload", METHOD_STORE))
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < clen {
+			// Embed decoy 'P' bytes and even fake PK\x05\x06 bytes inside the comment.
+			if i + 4 <= clen && i % 37 == 5 {
+				sb.AppendByte(0x50u8)
+				sb.AppendByte(0x4Bu8)
+				sb.AppendByte(0x05u8)
+				sb.AppendByte(0x06u8)
+				i += 4
+			} else if i % 11 == 0 {
+				sb.AppendByte(b'P')
+				i += 1
+			} else {
+				sb.AppendByte((b'a' as I64 + i % 26) as U8)
+				i += 1
+			}
+		}
+		let comment = sb.Build()
+		w.SetComment(comment)
+		let z = match w.Finish() {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("Finish failed for comment len ${clen}: " + e.ToString())
+				return
+			}
+		}
+		let arch = match Archive.Open(z) {
+			.Ok(a) => a
+			.Err(e) => {
+				t.Fail("Open failed for comment len ${clen}: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(arch.Comment(), comment)
+		match arch.ReadText("hello.txt") {
+			.Ok(s) => t.Equal(s, "eocd test payload")
+			.Err(e) => t.Fail("ReadText failed: " + e.ToString())
+		}
+	}
+}
+
+@Test
+fun TestZeroCopyReadStoredSliceAndIntoApis(t: ^testing.Test) {
+	var w = Writer.WithCapacity(4096, 4)
+	w.SetCompressionLevel(1)
+	let rawStore = StringToBytes("stored zero-copy payload 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	let rawDeflate = StringToBytes("repeated text repeated text repeated text repeated text repeated text repeated text")
+	AssertOk(t, w.AddSlice("a/stored.bin", rawStore.AsSlice(), METHOD_STORE))
+	AssertOk(t, w.AddSlice("b/deflated.txt", rawDeflate.AsSlice(), METHOD_DEFLATE))
+	AssertOk(t, w.AddDir("c/empty_dir"))
+
+	let expected = match w.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+	let dst: List[U8] = [b'H', b'D', b'R']
+	let appended = match w.FinishInto(dst) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("FinishInto failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(appended, expected.Len())
+	t.Equal(dst.Len(), 3 + expected.Len())
+	t.Assert(dst.AsSlice()[0..3] == "HDR".Bytes(), "FinishInto must preserve prefix")
+	t.Assert(dst.AsSlice()[3..dst.Len()] == expected.AsSlice(), "FinishInto must match Finish byte-for-byte")
+
+	// FinishInto must leave dst unmodified when comment exceeds 65535 bytes.
+	var badW = Writer.New()
+	AssertOk(t, badW.AddText("x.txt", "ok", METHOD_STORE))
+	let sb = StringBuilder.New()
+	var k: I64 = 0
+	for k < 65536 {
+		sb.AppendByte(b'c')
+		k += 1
+	}
+	badW.SetComment(sb.Build())
+	let prefixKeep: List[U8] = [1u8, 2u8, 3u8]
+	match badW.FinishInto(prefixKeep) {
+		.Ok(_) => t.Fail("expected InvalidFormat on >65535 comment")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.InvalidFormat)
+	}
+	t.Equal(prefixKeep.Len(), 3)
+
+	let arch = match Archive.Open(expected) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let storeEntry = match arch.Find("a/stored.bin") {
+		.Some(e) => e
+		.None => {
+			t.Fail("missing a/stored.bin")
+			return
+		}
+	}
+	let deflEntry = match arch.Find("b/deflated.txt") {
+		.Some(e) => e
+		.None => {
+			t.Fail("missing b/deflated.txt")
+			return
+		}
+	}
+	// ReadStoredSlice returns exact verified zero-copy slice for Store, rejects Deflate.
+	match arch.ReadStoredSlice(storeEntry) {
+		.Ok(sl) => t.Assert(sl == rawStore.AsSlice(), "ReadStoredSlice content mismatch")
+		.Err(e) => t.Fail("ReadStoredSlice failed: " + e.ToString())
+	}
+	match arch.ReadStoredSlice(deflEntry) {
+		.Ok(_) => t.Fail("ReadStoredSlice must reject METHOD_DEFLATE")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.UnsupportedMethod)
+	}
+
+	// ReadEntryInto appends cleanly after prefix for both Store and Deflate.
+	let outBuf: List[U8] = [b'>']
+	match arch.ReadEntryInto(storeEntry, outBuf) {
+		.Ok(n) => t.Equal(n, rawStore.Len())
+		.Err(e) => t.Fail("ReadEntryInto store failed: " + e.ToString())
+	}
+	match arch.ReadEntryInto(deflEntry, outBuf) {
+		.Ok(n) => t.Equal(n, rawDeflate.Len())
+		.Err(e) => t.Fail("ReadEntryInto deflate failed: " + e.ToString())
+	}
+	t.Equal(outBuf.Len(), 1 + rawStore.Len() + rawDeflate.Len())
+	t.Equal(outBuf[0], b'>')
+
+	// ReadEntryWithLimitInto rejects oversized entry without mutating dst.
+	let keepLen = outBuf.Len()
+	match arch.ReadEntryWithLimitInto(deflEntry, 10, outBuf) {
+		.Ok(_) => t.Fail("expected SizeMismatch on ReadEntryWithLimitInto")
+		.Err(e) => t.Assert(e.kind == ZipErrorKind.SizeMismatch)
+	}
+	t.Equal(outBuf.Len(), keepLen)
+
+	// DeflateLevel round-trip sanity.
+	let compLvl1 = DeflateLevel(rawDeflate, 1)
+	match Inflate(compLvl1) {
+		.Ok(dec) => t.Assert(dec.AsSlice() == rawDeflate.AsSlice(), "DeflateLevel(1) round-trip mismatch")
+		.Err(e) => t.Fail("Inflate(DeflateLevel(1)) failed: " + e.ToString())
+	}
+
+	// ZipStreamWriter.WithCapacity in-place Finish round-trip.
+	var sw = ZipStreamWriter.WithCapacity(512, 2)
+	AssertOk(t, sw.BeginEntry("stream/file.bin", METHOD_STORE))
+	AssertOk(t, sw.WriteChunkSlice(rawStore.AsSlice()))
+	AssertOk(t, sw.EndEntry())
+	let sBytes = match sw.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ZipStreamWriter.WithCapacity Finish failed: " + e.ToString())
+			return
+		}
+	}
+	let sArch = match Archive.Open(sBytes) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Archive.Open stream failed: " + e.ToString())
+			return
+		}
+	}
+	match sArch.Read("stream/file.bin") {
+		.Ok(b) => t.Assert(b.AsSlice() == rawStore.AsSlice(), "stream payload mismatch")
+		.Err(e) => t.Fail("stream Read failed: " + e.ToString())
 	}
 }

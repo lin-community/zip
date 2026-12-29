@@ -1,46 +1,12 @@
 //! Streaming ZIP archive writer using Data Descriptors (general-purpose bit flag 0x0008) and ZIP64 support.
 
-// Incremental IEEE 802.3 CRC-32 (polynomial 0xEDB88320) for zero-buffering streaming Store entries.
-const CRC32_POLY: U32 = 0xEDB88320 as U32
+// Incremental IEEE 802.3 CRC-32 initial/final XOR mask (`0xFFFFFFFF`).
 const CRC32_INIT: U32 = 0xFFFFFFFF as U32
-
-fun MakeCrc32Table() -> List[U32] {
-	let tbl = List[U32].WithCapacity(256)
-	var i: U32 = 0 as U32
-	for i < 256 as U32 {
-		var c = i
-		var bit: I64 = 0
-		for bit < 8 {
-			if (c & (1 as U32)) != 0 as U32 {
-				c = (c >> 1) ^ CRC32_POLY
-			} else {
-				c = c >> 1
-			}
-			bit += 1
-		}
-		tbl.Push(c)
-		i += 1 as U32
-	}
-	tbl
-}
-
-@NoGC
-fun UpdateCrc32Table(table: List[U32], crc: U32, chunk: Slice[U8]) -> U32 {
-	var c = crc
-	var i: I64 = 0
-	let n = chunk.Len()
-	for i < n {
-		let idx = ((c ^ (chunk[i] as U32)) & (0xFF as U32)) as I64
-		c = table[idx] ^ (c >> 8)
-		i += 1
-	}
-	c
-}
 
 /// Streaming ZIP writer emitting Local File Headers with Data Descriptor bit (`0x0008`).
 ///
 /// For `METHOD_STORE`, chunks are appended directly to the archive buffer while CRC-32 and byte counts
-/// are computed incrementally without holding a separate copy of the entry payload.
+/// are computed incrementally via slicing-by-8 without holding a separate copy of the entry payload.
 /// Supports both standard 32-bit and ZIP64 64-bit Data Descriptors and Central Directory records.
 pub struct ZipStreamWriter {
 	buf: List[U8]
@@ -68,7 +34,30 @@ def ZipStreamWriter {
 			entries: []
 			comment: ""
 			forceZip64: false
-			crcTable: MakeCrc32Table()
+			crcTable: []
+			active: false
+			activeName: ""
+			activeMethod: METHOD_STORE
+			activeLocalOffset: 0
+			activeCrc: CRC32_INIT
+			activeCompSize: 0
+			activeUncompSize: 0
+			activeZip64: false
+			deflatePending: []
+			finished: false
+		}
+	}
+
+	/// Creates a new streaming ZIP writer pre-sized for approximately `capBytes` output bytes and `capEntries` entries.
+	pub fun WithCapacity(capBytes: I64, capEntries: I64) -> ZipStreamWriter {
+		let bCap = if capBytes > 0 { capBytes } else { 0 }
+		let eCap = if capEntries > 0 { capEntries } else { 0 }
+		ZipStreamWriter{
+			buf: List[U8].WithCapacity(bCap)
+			entries: List[PendingEntry].WithCapacity(eCap)
+			comment: ""
+			forceZip64: false
+			crcTable: []
 			active: false
 			activeName: ""
 			activeMethod: METHOD_STORE
@@ -133,22 +122,8 @@ def ZipStreamWriter {
 		let flags = FLAG_UTF8 | FLAG_DATA_DESCRIPTOR
 
 		self.buf.Reserve(needed)
-		WriteU32LE(self.buf, SIG_LOCAL_FILE)
-		WriteU16LE(self.buf, versionNeeded)
-		WriteU16LE(self.buf, flags)
-		WriteU16LE(self.buf, method)
-		WriteU16LE(self.buf, 0 as U16)
-		WriteU16LE(self.buf, 0 as U16)
 		// Per APPNOTE.TXT §4.3.9.2, CRC and sizes in LFH are 0 when bit 3 (data descriptor) is set.
-		WriteU32LE(self.buf, 0 as U32)
-		WriteU32LE(self.buf, 0 as U32)
-		WriteU32LE(self.buf, 0 as U32)
-		WriteU16LE(self.buf, clean.Len() as U16)
-		WriteU16LE(self.buf, extraLen as U16)
-		AppendStringBytes(self.buf, clean)
-		if useZip64 {
-			WriteZip64ExtraLfh(self.buf, 0, 0)
-		}
+		AppendLocalFileHeader(self.buf, versionNeeded, flags, method, 0u32, 0u32, 0u32, clean, useZip64, 0, 0)
 
 		self.active = true
 		self.activeName = clean
@@ -182,7 +157,7 @@ def ZipStreamWriter {
 		if I64_MAX - self.activeUncompSize < n {
 			return .Err(ZipError.New(.SizeMismatch, "zip: streaming entry uncompressed size overflow"))
 		}
-		self.activeCrc = UpdateCrc32Table(self.crcTable, self.activeCrc, chunk)
+		self.activeCrc = Crc32UpdateSlice(self.activeCrc, chunk)
 		self.activeUncompSize += n
 
 		if self.activeMethod == METHOD_STORE {
@@ -230,15 +205,7 @@ def ZipStreamWriter {
 			return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
 		}
 		self.buf.Reserve(ddSize)
-		WriteU32LE(self.buf, SIG_DATA_DESCRIPTOR)
-		WriteU32LE(self.buf, crc)
-		if self.activeZip64 {
-			WriteU64LE(self.buf, self.activeCompSize as U64)
-			WriteU64LE(self.buf, self.activeUncompSize as U64)
-		} else {
-			WriteU32LE(self.buf, self.activeCompSize as U32)
-			WriteU32LE(self.buf, self.activeUncompSize as U32)
-		}
+		AppendDataDescriptor(self.buf, crc, self.activeCompSize, self.activeUncompSize, self.activeZip64)
 
 		let entryIsZip64 = self.activeZip64 || self.activeLocalOffset >= ZIP_U32_MAX
 		self.entries.Push(PendingEntry{
@@ -287,21 +254,7 @@ def ZipStreamWriter {
 		}
 
 		self.buf.Reserve(needed)
-		WriteU32LE(self.buf, SIG_LOCAL_FILE)
-		WriteU16LE(self.buf, versionNeeded)
-		WriteU16LE(self.buf, FLAG_UTF8)
-		WriteU16LE(self.buf, METHOD_STORE)
-		WriteU16LE(self.buf, 0 as U16)
-		WriteU16LE(self.buf, 0 as U16)
-		WriteU32LE(self.buf, 0 as U32)
-		WriteU32LE(self.buf, 0 as U32)
-		WriteU32LE(self.buf, 0 as U32)
-		WriteU16LE(self.buf, clean.Len() as U16)
-		WriteU16LE(self.buf, extraLen as U16)
-		AppendStringBytes(self.buf, clean)
-		if useZip64 {
-			WriteZip64ExtraLfh(self.buf, 0, 0)
-		}
+		AppendLocalFileHeader(self.buf, versionNeeded, FLAG_UTF8, METHOD_STORE, 0u32, 0u32, 0u32, clean, useZip64, 0, 0)
 
 		self.entries.Push(PendingEntry{
 			name: clean
@@ -317,7 +270,7 @@ def ZipStreamWriter {
 		.Ok(.())
 	}
 
-	/// Finalizes the streaming archive, writing Central Directory, optional ZIP64 EOCD/Locator, and EOCD.
+	/// Finalizes the streaming archive in place, writing Central Directory, optional ZIP64 EOCD/Locator, and EOCD.
 	pub fun Finish(var self) -> List[U8] ! ZipError {
 		if self.finished {
 			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
@@ -326,6 +279,7 @@ def ZipStreamWriter {
 			return .Err(ZipError.New(.InvalidFormat, "zip: cannot finish archive with an open streaming entry"))
 		}
 		self.finished = true
-		FinalizeArchiveBuffer(self.buf, self.entries, self.comment, self.forceZip64)
+		try AppendCentralDirectoryAndEocd(self.buf, self.buf.Len(), self.entries, self.comment, self.forceZip64)
+		.Ok(self.buf)
 	}
 }
