@@ -1,0 +1,361 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun ZipHexNibble(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
+	-1
+}
+
+fun DecodeZipRleHex(t: ^testing.Test, spec: String) -> List[U8] {
+	let out: List[U8] = []
+	let n = spec.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = spec.ByteAt(i)
+		if b == b'Z' {
+			i += 1
+			var count: I64 = 0
+			for i < n && spec.ByteAt(i) != b';' {
+				let d = spec.ByteAt(i)
+				t.Assert(d >= b'0' && d <= b'9', "invalid RLE digit")
+				count = count * 10 + (d - b'0') as I64
+				i += 1
+			}
+			t.Assert(i < n && spec.ByteAt(i) == b';', "unterminated RLE count")
+			i += 1
+			var z: I64 = 0
+			for z < count {
+				out.Push(0 as U8)
+				z += 1
+			}
+		} else {
+			t.Assert(i + 1 < n, "odd hex length")
+			let hi = ZipHexNibble(b)
+			let lo = ZipHexNibble(spec.ByteAt(i + 1))
+			t.Assert(hi >= 0 && lo >= 0, "invalid hex nibble")
+			out.Push(((hi << 4) | lo) as U8)
+			i += 2
+		}
+	}
+	out
+}
+
+// Real offline Python 3 `zipfile` archive (792 bytes):
+// comment="py-zipfile-interop", sub/ (dir), sub/store.txt (Store), sub/deflate.txt (Deflate), docs/中文-测试.bin (Deflate, 0..255).
+const PY_ZIP_STD_VEC: String = "504b0304140000000000c4a99d5dZ12;040000007375622f504b030414000000000000002100bedbdf7e1a0000001a0000000d0000007375622f73746f72652e74787453746f72656420627920507974686f6e207a697066696c65210a504b030414000000080000002100f8601de1350000001c0200000f0000007375622f6465666c6174652e747874f3c9ccd30ea82cc9c8cf5370494dcb492c4955c8cc2b492dca2f5048ce484dce563030343236313533b7b05454f019553c92140300504b030414000008080000002100738c0529050100000001000016000000646f63732fe4b8ade696872de6b58be8af952e62696e010001fffe000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff504b01021403140000000000c4a99d5dZ12;04Z9;1000fd41000000007375622f504b0102140314000000000000002100bedbdf7e1a0000001a0000000dZ11;8001220000007375622f73746f72652e747874504b0102140314000000080000002100f8601de1350000001c0200000fZ11;8001670000007375622f6465666c6174652e747874504b0102140314000008080000002100738c0529050100000001000016Z11;8001c9000000646f63732fe4b8ade696872de6b58be8af952e62696e504b05060000000004000400ee00000002020000120070792d7a697066696c652d696e7465726f70"
+
+// Real offline Python 3 `zipfile` ZIP64 (`force_zip64=True`) archive (335 bytes):
+// z64/deflated.txt (Deflate) + z64/stored.bin (Store, [0, 1, 127, 128, 254, 255]).
+const PY_ZIP_64_VEC: String = "504b03042d0000000800000021002ecbc879ffffffffffffffff100014007a36342f6465666c617465642e74787401001000800100000000000037000000000000000ba82cc9c8cf5388f20c303351282e294a4dcccdcc4b5748492c495448492d4e2eca2c28c92f522848acccc94f4c51540818554f55f500504b03042d000000000000002100e700f6f9ffffffffffffffff0e0014007a36342f73746f7265642e62696e01001000060000000000000006Z8;017f80feff504b01022d032d0000000800000021002ecbc879370000008001000010Z11;8001000000007a36342f6465666c617465642e747874504b01022d032d000000000000002100e700f6f906000000060000000eZ11;8001790000007a36342f73746f7265642e62696e504b050600000000020002007a000000bf0000000000"
+
+// Real offline Python 3 `zipfile` Zip-Bomb (128 KiB zeros deflated into 143 bytes -> ~916:1 ratio).
+const PY_ZIP_BOMB_VEC: String = "504b0304140000000800c4a99d5dcdcde87e8f0000000000020008000000626f6d622e62696eedc13101000000c2a0f54fed610da0Z127;6e504b01021403140000000800c4a99d5dcdcde87e8f0000000000020008Z11;800100000000626f6d622e62696e504b0506000000000100010036000000b50000000000"
+
+// Real offline Python 3 `zipfile` Zip-Slip (`../escape.txt`), absolute (`/etc/passwd`), Windows drive (`C:\Windows\evil.txt`), and Unix symlink (`link_out`).
+const PY_ZIP_SLIP_VEC: String = "504b0304140000000000c4a99d5d7e5304d905000000050000000d0000002e2e2f6573636170652e74787470776e6564504b01021403140000000000c4a99d5d7e5304d905000000050000000dZ11;8001000000002e2e2f6573636170652e747874504b050600000000010001003b000000300000000000"
+const PY_ZIP_ABS_VEC: String = "504b0304140000000000c4a99d5d7e5304d905000000050000000b0000002f6574632f70617373776470776e6564504b01021403140000000000c4a99d5d7e5304d905000000050000000bZ11;8001000000002f6574632f706173737764504b05060000000001000100390000002e0000000000"
+const PY_ZIP_DRIVE_VEC: String = "504b0304140000000000c4a99d5d7e5304d9050000000500000013000000433a5c57696e646f77735c6576696c2e74787470776e6564504b01021403140000000000c4a99d5d7e5304d9050000000500000013Z11;800100000000433a5c57696e646f77735c6576696c2e747874504b0506000000000100010041000000360000000000"
+const PY_ZIP_SYM_VEC: String = "504b0304140000000000000021000ab91f290b0000000b000000080000006c696e6b5f6f75742f6574632f706173737764504b01021403140000000000000021000ab91f290b0000000b00000008Z11;ffa1000000006c696e6b5f6f7574504b0506000000000100010036000000310000000000"
+
+@Test
+fun TestPythonZipfileStoreDeflateAndZip64Interop(t: ^testing.Test) {
+	// 1. Standard Store + Deflate + Dir + UTF-8 + Binary + Archive Comment
+	let stdBytes = DecodeZipRleHex(t, PY_ZIP_STD_VEC)
+	t.Equal(stdBytes.Len(), 792)
+
+	let arch = match Archive.Open(stdBytes) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Archive.Open Python std zip failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(arch.Comment(), "py-zipfile-interop")
+	t.Equal(arch.Entries().Len(), 4)
+
+	match arch.ReadText("sub/store.txt") {
+		.Ok(s) => t.Equal(s, "Stored by Python zipfile!\n")
+		.Err(e) => t.Fail("ReadText sub/store.txt failed: " + e.ToString())
+	}
+
+	var expectedDeflate = ""
+	var di: I64 = 0
+	for di < 12 {
+		expectedDeflate = expectedDeflate + "Lin+Python Deflate interop check 0123456789! "
+		di += 1
+	}
+	match arch.ReadText("sub/deflate.txt") {
+		.Ok(s) => t.Equal(s, expectedDeflate)
+		.Err(e) => t.Fail("ReadText sub/deflate.txt failed: " + e.ToString())
+	}
+
+	let binData = match arch.Read("docs/中文-测试.bin") {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Read UTF-8 binary entry failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(binData.Len(), 256)
+	var bi: I64 = 0
+	for bi < 256 {
+		t.Equal(binData[bi] as I64, bi)
+		bi += 1
+	}
+
+	// Verify OpenFile reads raw binary ZIP bytes from disk cleanly via fs.ReadBytes
+	let dir = t.TempDir()
+	let diskZip = dir + "/py_std.zip"
+	match fs.WriteBytes(diskZip, stdBytes.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteBytes py_std.zip failed: " + e.ToString())
+	}
+	let diskArch = match Archive.OpenFile(diskZip) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Archive.OpenFile failed on binary Python zip: " + e.ToString())
+			return
+		}
+	}
+	let outDir = dir + "/extracted"
+	match diskArch.ExtractToSecure(outDir, SecurityLimits.Default()) {
+		.Ok(names) => t.Equal(names.Len(), 4)
+		.Err(e) => t.Fail("ExtractToSecure failed: " + e.ToString())
+	}
+	match fs.ReadBytes(outDir + "/docs/中文-测试.bin") {
+		.Ok(b) => {
+			t.Equal(b.Len(), 256)
+			t.Equal(b[255] as I64, 255)
+		}
+		.Err(e) => t.Fail("ReadBytes extracted UTF-8 bin failed: " + e.ToString())
+	}
+
+	// 2. Python ZIP64 Store + Deflate
+	let z64Bytes = DecodeZipRleHex(t, PY_ZIP_64_VEC)
+	let z64Arch = match Archive.Open(z64Bytes) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Archive.Open Python ZIP64 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(z64Arch.Entries().Len(), 2)
+	var expectedZ64 = ""
+	var zi: I64 = 0
+	for zi < 8 {
+		expectedZ64 = expectedZ64 + "Python ZIP64 streaming data descriptor payload! "
+		zi += 1
+	}
+	match z64Arch.ReadText("z64/deflated.txt") {
+		.Ok(s) => t.Equal(s, expectedZ64)
+		.Err(e) => t.Fail("ReadText Python ZIP64 deflated failed: " + e.ToString())
+	}
+	match z64Arch.Read("z64/stored.bin") {
+		.Ok(b) => {
+			t.Equal(b.Len(), 6)
+			t.Equal(b[0] as I64, 0)
+			t.Equal(b[2] as I64, 127)
+			t.Equal(b[3] as I64, 128)
+			t.Equal(b[5] as I64, 255)
+		}
+		.Err(e) => t.Fail("Read Python ZIP64 stored failed: " + e.ToString())
+	}
+
+	// 3. Corrupt 1 byte in Python Store entry payload -> must fail with CrcMismatch
+	let badZip = List[U8].WithCapacity(stdBytes.Len())
+	badZip.AppendAll(stdBytes)
+	// Offset 77 is inside "Stored by Python zipfile!\n"
+	badZip.Set(77, badZip[77] ^ (0x01 as U8))
+	match Archive.Open(badZip) {
+		.Ok(a) => match a.Read("sub/store.txt") {
+			.Ok(_) => t.Fail("expected CrcMismatch on 1-bit corrupted Python zip entry")
+			.Err(e) => t.Assert(e.kind == .CrcMismatch, "expected CrcMismatch error kind")
+		}
+		.Err(e) => t.Fail("Archive.Open should succeed before payload read: " + e.ToString())
+	}
+}
+
+@Test
+fun TestPythonZipSlipBombAndLstatSymlinkGuards(t: ^testing.Test) {
+	let base = t.TempDir()
+
+	// 1. Zip-Slip (../escape.txt), Absolute (/etc/passwd), Windows Drive (C:\Windows\evil.txt), Unix Symlink
+	let maliciousVecs: List[String] = [
+		PY_ZIP_SLIP_VEC, PY_ZIP_ABS_VEC, PY_ZIP_DRIVE_VEC, PY_ZIP_SYM_VEC,
+	]
+	var vi: I64 = 0
+	for vi < maliciousVecs.Len() {
+		let raw = DecodeZipRleHex(t, maliciousVecs[vi])
+		let arch = match Archive.Open(raw) {
+			.Ok(a) => a
+			.Err(e) => {
+				t.Fail("Archive.Open malicious vec failed: " + e.ToString())
+				return
+			}
+		}
+		match arch.ExtractToSecure(base + "/evil_${vi}/sub", SecurityLimits.Default()) {
+			.Ok(_) => t.Fail("expected UnsafePath rejection for malicious Python zip #${vi}")
+			.Err(e) => t.Assert(e.kind == .UnsafePath, "expected UnsafePath error kind")
+		}
+		vi += 1
+	}
+	t.Assert(!fs.Exists(base + "/evil_0/escape.txt"), "Zip-Slip must never write outside destDir")
+
+	// 2. Python Zip-Bomb (128 KiB zeros in 143 compressed bytes, ratio ~916:1)
+	let bombRaw = DecodeZipRleHex(t, PY_ZIP_BOMB_VEC)
+	match Archive.OpenWithLimits(bombRaw, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("expected OpenWithLimits to reject 916:1 Python zip bomb")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb error kind")
+	}
+	let bombArch = match Archive.Open(bombRaw) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Archive.Open bomb failed: " + e.ToString())
+			return
+		}
+	}
+	match bombArch.ExtractToSecure(base + "/bomb_out", SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("expected ExtractToSecure to reject Python zip bomb")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb error kind")
+	}
+	match bombArch.ExtractToWithLimits(base + "/bomb_cap", 65536, 65536) {
+		.Ok(_) => t.Fail("expected ExtractToWithLimits to reject entry exceeding 64 KiB cap")
+		.Err(e) => t.Assert(e.kind == .SizeMismatch, "expected SizeMismatch error kind")
+	}
+	t.Assert(!fs.Exists(base + "/bomb_out/bomb.bin"), "zip bomb must never be materialized")
+
+	// 3. Pre-existing filesystem symlink Lstat guard (Unix)
+	let outside = base + "/zip_outside"
+	_ = fs.EnsureDir(outside)
+	_ = fs.WriteText(outside + "/secret.txt", "keep-safe")
+	let dest = base + "/zip_dest"
+	_ = fs.EnsureDir(dest)
+	if CreateZipSymlinkForTest(outside, dest + "/trap") {
+		var w = Writer.New()
+		_ = w.AddText("trap/pwn.txt", "escaped", METHOD_STORE)
+		let zbytes = match w.Finish() {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("Finish failed: " + e.ToString())
+				return
+			}
+		}
+		let a = match Archive.Open(zbytes) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("Open failed: " + e.ToString())
+				return
+			}
+		}
+		match a.ExtractToSecure(dest, SecurityLimits.Default()) {
+			.Ok(_) => t.Fail("expected Lstat guard to reject symlinked directory component")
+			.Err(e) => t.Assert(e.kind == .UnsafePath, "expected UnsafePath from Lstat symlink guard")
+		}
+		t.Assert(!fs.Exists(outside + "/pwn.txt"), "must not write through existing symlink dir")
+	}
+
+	let destLink = base + "/zip_dest_link"
+	if CreateZipSymlinkForTest(outside, destLink) {
+		var w2 = Writer.New()
+		_ = w2.AddText("via_link.txt", "escaped", METHOD_STORE)
+		let zbytes2 = match w2.Finish() {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("Finish failed: " + e.ToString())
+				return
+			}
+		}
+		let a2 = match Archive.Open(zbytes2) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("Open failed: " + e.ToString())
+				return
+			}
+		}
+		match a2.ExtractTo(destLink) {
+			.Ok(_) => t.Fail("expected Lstat guard to reject symlinked destDir")
+			.Err(e) => t.Assert(e.kind == .UnsafePath, "expected UnsafePath from symlinked destDir")
+		}
+		t.Assert(!fs.Exists(outside + "/via_link.txt"), "must not extract into symlinked destDir")
+	}
+}
+
+@Test
+fun TestSignaturelessDataDescriptorWithSigMatchingCrc(t: ^testing.Test) {
+	// VerifyDataDescriptor must accept a signature-less 12-byte descriptor whose CRC equals 0x08074B50.
+	let dd: List[U8] = []
+	WriteU32LE(dd, SIG_DATA_DESCRIPTOR)
+	WriteU32LE(dd, 10 as U32)
+	WriteU32LE(dd, 10 as U32)
+	match VerifyDataDescriptor(dd, 0, SIG_DATA_DESCRIPTOR, 10, 10, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected signature-less descriptor with CRC==SIG_DATA_DESCRIPTOR to pass: " + e.ToString())
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentZipWriteReadRace(t: ^testing.Test) {
+	let sharedPyZip = DecodeZipRleHex(t, PY_ZIP_STD_VEC)
+	let tasks: List[Task[I64]] = []
+
+	var w: I64 = 0
+	for w < 8 {
+		let workerId = w
+		let task = spawn {
+			var errs: I64 = 0
+			var iter: I64 = 0
+			for iter < 12 {
+				var zw = Writer.New()
+				let payload = "zip-race-worker-${workerId}-iter-${iter} repeated payload for deflate!"
+				if let .Err(_) = zw.AddText("w${workerId}/f${iter}.txt", payload, METHOD_DEFLATE) {
+					errs += 1
+				}
+				match zw.Finish() {
+					.Ok(buf) => match Archive.Open(buf) {
+						.Ok(arch) => match arch.ReadText("w${workerId}/f${iter}.txt") {
+							.Ok(got) => {
+								if got != payload {
+									errs += 1
+								}
+							}
+							.Err(_) => errs += 1
+						}
+						.Err(_) => errs += 1
+					}
+					.Err(_) => errs += 1
+				}
+				match Archive.Open(sharedPyZip) {
+					.Ok(pyArch) => match pyArch.ReadText("sub/store.txt") {
+						.Ok(s) => {
+							if s != "Stored by Python zipfile!\n" {
+								errs += 1
+							}
+						}
+						.Err(_) => errs += 1
+					}
+					.Err(_) => errs += 1
+				}
+				iter += 1
+			}
+			errs
+		}
+		tasks.Push(task)
+		w += 1
+	}
+	var failures: I64 = 0
+	for task in tasks {
+		failures += task.Join()
+	}
+	t.Equal(failures, 0)
+}

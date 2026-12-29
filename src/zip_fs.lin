@@ -5,14 +5,78 @@
 import std.fs
 import std.path
 
+fun GuardZipExtractionDestination(destDir: String) -> Unit ! ZipError {
+	match fs.Lstat(destDir) {
+		.Ok(m) => {
+			if m.isSymlink {
+				return .Err(ZipError.New(.UnsafePath, "zip: destination directory cannot be a symlink: " + destDir))
+			}
+			if !m.isDir {
+				return .Err(ZipError.New(.IoError, "zip: destination path exists and is not a directory: " + destDir))
+			}
+		}
+		.Err(e) => {
+			if e.kind != .NotFound {
+				return .Err(ZipError.New(.IoError, "zip: failed to inspect destination directory: " + e.ToString()))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun GuardZipExtractionTarget(destDir: String, cleanName: String, isDirectory: Bool) -> Unit ! ZipError {
+	let trimmed = if cleanName.EndsWith("/") {
+		cleanName.Slice(0, cleanName.Len() - 1)
+	} else {
+		cleanName
+	}
+	let n = trimmed.Len()
+	var pos: I64 = 0
+	for pos < n {
+		var next = pos
+		for next < n && trimmed.ByteAt(next) != b'/' {
+			next += 1
+		}
+		if next > pos {
+			let rel = trimmed.Slice(0, next)
+			let isLast = next >= n
+			let full = try SafeExtractPath(destDir, rel)
+			match fs.Lstat(full) {
+				.Ok(m) => {
+					if m.isSymlink {
+						return .Err(ZipError.New(.UnsafePath, "zip: refusing to traverse or overwrite existing symlink: " + rel))
+					}
+					if isLast {
+						if isDirectory && !m.isDir {
+							return .Err(ZipError.New(.IoError, "zip: existing non-directory blocks directory entry: " + rel))
+						}
+						if !isDirectory && m.isDir {
+							return .Err(ZipError.New(.IoError, "zip: existing directory blocks file entry: " + rel))
+						}
+					} else if !m.isDir {
+						return .Err(ZipError.New(.IoError, "zip: existing non-directory component blocks extraction: " + rel))
+					}
+				}
+				.Err(e) => {
+					if e.kind != .NotFound {
+						return .Err(ZipError.New(.IoError, "zip: failed to inspect extraction target " + rel + ": " + e.ToString()))
+					}
+				}
+			}
+		}
+		pos = next + 1
+	}
+	.Ok(.())
+}
+
 def Archive {
 	/// Reads a ZIP file from disk and parses it.
 	pub fun OpenFile(filePath: String) -> Archive ! ZipError {
-		let raw = match fs.ReadText(filePath) {
-			.Ok(s) => s
+		let raw = match fs.ReadBytes(filePath) {
+			.Ok(b) => b
 			.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to read file: " + e.ToString()))
 		}
-		Archive.Open(StringToBytes(raw))
+		Archive.Open(raw)
 	}
 
 	/// Safely extracts all entries into `destDir`, rejecting Zip Slip / path traversal entries.
@@ -55,6 +119,7 @@ def Archive {
 			i += 1
 		}
 
+		try GuardZipExtractionDestination(destDir)
 		match fs.EnsureDir(destDir) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create destination dir: " + e.ToString()))
@@ -65,6 +130,7 @@ def Archive {
 		for i < self.entries.Len() {
 			let entry = self.entries[i]
 			let clean = cleanNames[i]
+			try GuardZipExtractionTarget(destDir, clean, clean.EndsWith("/"))
 			let targetPath = try SafeExtractPath(destDir, clean)
 
 			if clean.EndsWith("/") {
@@ -133,6 +199,7 @@ def Archive {
 			i += 1
 		}
 
+		try GuardZipExtractionDestination(destDir)
 		match fs.EnsureDir(destDir) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create destination dir: " + e.ToString()))
@@ -143,6 +210,7 @@ def Archive {
 		for i < self.entries.Len() {
 			let entry = self.entries[i]
 			let clean = cleanNames[i]
+			try GuardZipExtractionTarget(destDir, clean, clean.EndsWith("/"))
 			let targetPath = try SafeExtractPath(destDir, clean)
 
 			if clean.EndsWith("/") {

@@ -1,0 +1,13 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.IS_UNIX)
+
+import std.process
+
+fun CreateZipSymlinkForTest(target: String, linkPath: String) -> Bool {
+	var cmd = process.Command.New("ln")
+	let args = ["-s", target, linkPath]
+	cmd.Args(args.AsSlice())
+	match cmd.Output() {
+		.Ok(o) => o.IsSuccess()
+		.Err(_) => false
+	}
+}

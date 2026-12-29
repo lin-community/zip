@@ -1,0 +1,7 @@
+@file:When(BuildTarget.IS_TEST && !BuildTarget.IS_UNIX)
+
+fun CreateZipSymlinkForTest(target: String, linkPath: String) -> Bool {
+	_ = target
+	_ = linkPath
+	false
+}

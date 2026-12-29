@@ -283,16 +283,14 @@ fun VerifyDataDescriptor(
 		return .Err(ZipError.New(.InvalidFormat, "zip: data descriptor offset out of bounds"))
 	}
 	let rem = totalLen - ddOff
-	var off = ddOff
-	var hasSig = false
-	if rem >= 4 && ReadU32LE(data, off) == SIG_DATA_DESCRIPTOR {
-		hasSig = true
-		off += 4
-	}
 	let bodyNeed: I64 = if useZip64 { 20 } else { 12 }
-	if totalLen - off < bodyNeed {
+	if rem < bodyNeed {
 		return .Err(ZipError.New(.InvalidFormat, "zip: truncated data descriptor"))
 	}
+
+	let hasSig = rem >= 4 + bodyNeed && ReadU32LE(data, ddOff) == SIG_DATA_DESCRIPTOR
+	let off = if hasSig { ddOff + 4 } else { ddOff }
+
 	let ddCrc = ReadU32LE(data, off)
 	let ddComp = if useZip64 {
 		try ReadI64LEChecked(data, off + 4, "data descriptor compressed size")
@@ -304,17 +302,30 @@ fun VerifyDataDescriptor(
 	} else {
 		ReadU32LE(data, off + 8) as I64
 	}
-	if ddCrc != expectedCrc {
-		// If signatureless check accidentally matched SIG_DATA_DESCRIPTOR as CRC (0x08074B50), fallback.
-		if hasSig {
-			return .Err(ZipError.New(.CrcMismatch, "zip: data descriptor CRC-32 mismatch"))
+	if ddCrc == expectedCrc && ddComp == expectedComp && ddUncomp == expectedUncomp {
+		return .Ok(.())
+	}
+	// If a signatureless descriptor happens to have CRC == SIG_DATA_DESCRIPTOR (0x08074B50), retry at ddOff.
+	if hasSig && expectedCrc == SIG_DATA_DESCRIPTOR {
+		let rawCrc = ReadU32LE(data, ddOff)
+		let rawComp = if useZip64 {
+			try ReadI64LEChecked(data, ddOff + 4, "data descriptor compressed size")
+		} else {
+			ReadU32LE(data, ddOff + 4) as I64
 		}
+		let rawUncomp = if useZip64 {
+			try ReadI64LEChecked(data, ddOff + 12, "data descriptor uncompressed size")
+		} else {
+			ReadU32LE(data, ddOff + 8) as I64
+		}
+		if rawCrc == expectedCrc && rawComp == expectedComp && rawUncomp == expectedUncomp {
+			return .Ok(.())
+		}
+	}
+	if ddCrc != expectedCrc {
 		return .Err(ZipError.New(.CrcMismatch, "zip: data descriptor CRC-32 mismatch"))
 	}
-	if ddComp != expectedComp || ddUncomp != expectedUncomp {
-		return .Err(ZipError.New(.SizeMismatch, "zip: data descriptor size mismatch"))
-	}
-	.Ok(.())
+	.Err(ZipError.New(.SizeMismatch, "zip: data descriptor size mismatch"))
 }
 
 fun ParseArchiveInternal(data: List[U8], maxEntries: I64, enforceLimits: Bool) -> Archive ! ZipError {
