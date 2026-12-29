@@ -100,3 +100,86 @@ fun BenchZipStoreAndDeflate(b: ^testing.Bench) {
 		}
 	})
 }
+
+fun WriteZip64BenchArchive(files: List[struct(String, List[U8])], method: U16) -> List[U8] ! ZipError {
+	var w = Writer.NewZip64()
+	var i: I64 = 0
+	for i < files.Len() {
+		let entry = files[i]
+		try w.AddBytes(entry.0, entry.1, method)
+		i += 1
+	}
+	w.Finish()
+}
+
+fun WriteStreamBenchArchive(files: List[struct(String, List[U8])], method: U16) -> List[U8] ! ZipError {
+	var w = ZipStreamWriter.New()
+	var i: I64 = 0
+	for i < files.Len() {
+		let entry = files[i]
+		try w.BeginEntry(entry.0, method)
+		try w.WriteChunk(entry.1)
+		try w.EndEntry()
+		i += 1
+	}
+	w.Finish()
+}
+
+@Bench
+fun BenchZip64AndStream(b: ^testing.Bench) {
+	let files = MakeZipBenchFiles(16, 4096)
+	let totalBytes: I64 = 16 * 4096
+	let zip64Buf = match WriteZip64BenchArchive(files, METHOD_STORE) {
+		.Ok(z) => z
+		.Err(_) => return
+	}
+
+	b.Run("zip64_store_write_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match WriteZip64BenchArchive(files, METHOD_STORE) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		}
+	})
+
+	b.Run("zip64_store_read_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match Archive.Open(zip64Buf) {
+				.Ok(arch) => {
+					var total: I64 = 0
+					for e in arch.Entries() {
+						match arch.ReadEntry(e) {
+							.Ok(buf) => total += buf.Len()
+							.Err(_) => {}
+						}
+					}
+					sb.Keep(total)
+				}
+				.Err(_) => {}
+			}
+		}
+	})
+
+	b.Run("stream_store_write_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match WriteStreamBenchArchive(files, METHOD_STORE) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		}
+	})
+
+	b.Run("stream_deflate_write_16x4k", (sb: ^testing.Bench) => {
+		sb.SetBytes(totalBytes)
+		sb.Iter { =>
+			match WriteStreamBenchArchive(files, METHOD_DEFLATE) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		}
+	})
+}

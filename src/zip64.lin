@@ -1,0 +1,314 @@
+//! ZIP64 format structures, extra-field codecs, EOCD64 parsing/writing, and security budgets.
+
+const SIG_DATA_DESCRIPTOR: U32 = 0x08074B50 as U32
+const SIG_ZIP64_EOCD: U32 = 0x06064B50 as U32
+const SIG_ZIP64_EOCD_LOCATOR: U32 = 0x07064B50 as U32
+const EXTRA_ID_ZIP64: U16 = 0x0001 as U16
+const FLAG_DATA_DESCRIPTOR: U16 = 0x0008 as U16
+const VERSION_NEEDED_ZIP64: U16 = 45 as U16
+const ZIP64_SENTINEL_U16: U16 = 0xFFFF as U16
+const ZIP64_SENTINEL_U32: U32 = 0xFFFFFFFF as U32
+const ZIP64_EOCD_FIXED_BODY: I64 = 44
+const ZIP64_EOCD_MIN_SIZE: I64 = 56
+const ZIP64_LOCATOR_SIZE: I64 = 20
+
+/// Default maximum number of entries accepted when opening an archive with `SecurityLimits`.
+pub const DEFAULT_MAX_ENTRIES: I64 = 100000
+
+/// Default maximum compression expansion ratio (uncompressed / compressed) guarded against zip bombs.
+pub const DEFAULT_MAX_COMPRESSION_RATIO: I64 = 100
+
+/// Minimum uncompressed byte size before compression ratio checks are enforced (avoids false positives on tiny files).
+pub const DEFAULT_MIN_RATIO_CHECK_BYTES: I64 = 1024
+
+/// Configurable resource and zip-bomb safety limits for opening, reading, and extracting ZIP archives.
+pub struct SecurityLimits {
+	pub maxEntries: I64 = DEFAULT_MAX_ENTRIES
+	pub maxEntryBytes: I64 = DEFAULT_MAX_ENTRY_BYTES
+	pub maxTotalBytes: I64 = DEFAULT_MAX_TOTAL_BYTES
+	pub maxCompressionRatio: I64 = DEFAULT_MAX_COMPRESSION_RATIO
+	pub minRatioCheckBytes: I64 = DEFAULT_MIN_RATIO_CHECK_BYTES
+	pub allowSymlinks: Bool = false
+}
+
+def SecurityLimits {
+	/// Returns default security limits (100k entries, 256 MiB per entry/total, 100:1 ratio cap above 1 KiB).
+	pub fun Default() -> SecurityLimits {
+		SecurityLimits{}
+	}
+
+	/// Validates that all configured limits are non-negative.
+	pub fun Validate(self) -> Unit ! ZipError {
+		if self.maxEntries < 0 || self.maxEntryBytes < 0 || self.maxTotalBytes < 0 ||
+				self.maxCompressionRatio < 0 || self.minRatioCheckBytes < 0 {
+			return .Err(ZipError.New(.InvalidFormat, "zip: security limits cannot be negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Validates that `uncompressedSize` relative to `compressedSize` does not exceed `maxRatio`.
+///
+/// Ratio enforcement is skipped when `maxRatio == 0` or `uncompressedSize < minCheckBytes`.
+pub fun ValidateCompressionRatio(
+	compressedSize: I64,
+	uncompressedSize: I64,
+	maxRatio: I64,
+	minCheckBytes: I64,
+) -> Unit ! ZipError {
+	if compressedSize < 0 || uncompressedSize < 0 {
+		return .Err(ZipError.New(.InvalidFormat, "zip: negative entry size"))
+	}
+	if maxRatio <= 0 || uncompressedSize < minCheckBytes {
+		return .Ok(.())
+	}
+	if compressedSize == 0 {
+		if uncompressedSize > 0 {
+			return .Err(ZipError.New(.ZipBomb, "zip: zero compressed size with non-zero uncompressed payload"))
+		}
+		return .Ok(.())
+	}
+	// Overflow-safe check: uncompressedSize / compressedSize > maxRatio  <=>  (uncompressedSize - 1) / maxRatio >= compressedSize
+	if (uncompressedSize - 1) / maxRatio >= compressedSize {
+		return .Err(ZipError.New(.ZipBomb, "zip: compression ratio exceeds configured limit"))
+	}
+	.Ok(.())
+}
+
+@NoGC
+fun ReadU64LE(data: List[U8], off: I64) -> U64 {
+	let lo = ReadU32LE(data, off) as U64
+	let hi = ReadU32LE(data, off + 4) as U64
+	lo | (hi << 32)
+}
+
+fun ReadI64LEChecked(data: List[U8], off: I64, label: String) -> I64 ! ZipError {
+	let raw = ReadU64LE(data, off)
+	if (raw >> 63) != 0 as U64 {
+		return .Err(ZipError.New(.InvalidFormat, "zip: " + label + " exceeds signed 63-bit range"))
+	}
+	.Ok(raw as I64)
+}
+
+fun WriteU64LE(out: List[U8], v: U64) {
+	WriteU32LE(out, (v & (0xFFFFFFFF as U64)) as U32)
+	WriteU32LE(out, ((v >> 32) & (0xFFFFFFFF as U64)) as U32)
+}
+
+struct Zip64Extra {
+	found: Bool = false
+	hasUncompressedSize: Bool = false
+	uncompressedSize: I64 = 0
+	hasCompressedSize: Bool = false
+	compressedSize: I64 = 0
+	hasLocalHeaderOffset: Bool = false
+	localHeaderOffset: I64 = 0
+	hasDiskStart: Bool = false
+	diskStart: I64 = 0
+}
+
+fun ParseZip64Extra(
+	data: List[U8],
+	extraOff: I64,
+	extraLen: I64,
+	needUncomp: Bool,
+	needComp: Bool,
+	needOffset: Bool,
+	needDisk: Bool,
+) -> Zip64Extra ! ZipError {
+	if extraOff < 0 || extraLen < 0 || data.Len() - extraOff < extraLen {
+		return .Err(ZipError.New(.InvalidFormat, "zip: extra field bounds out of range"))
+	}
+	let extraEnd = extraOff + extraLen
+	var pos = extraOff
+	for extraEnd - pos >= 4 {
+		let headerId = ReadU16LE(data, pos)
+		let fieldLen = ReadU16LE(data, pos + 2) as I64
+		pos += 4
+		if extraEnd - pos < fieldLen {
+			return .Err(ZipError.New(.InvalidFormat, "zip: truncated extra field block"))
+		}
+		if headerId == EXTRA_ID_ZIP64 {
+			let blockEnd = pos + fieldLen
+			var cur = pos
+			var res = Zip64Extra{ found: true }
+			if needUncomp {
+				if blockEnd - cur < 8 {
+					return .Err(ZipError.New(.InvalidFormat, "zip: truncated ZIP64 uncompressed size"))
+				}
+				res.uncompressedSize = try ReadI64LEChecked(data, cur, "ZIP64 uncompressed size")
+				res.hasUncompressedSize = true
+				cur += 8
+			}
+			if needComp {
+				if blockEnd - cur < 8 {
+					return .Err(ZipError.New(.InvalidFormat, "zip: truncated ZIP64 compressed size"))
+				}
+				res.compressedSize = try ReadI64LEChecked(data, cur, "ZIP64 compressed size")
+				res.hasCompressedSize = true
+				cur += 8
+			}
+			if needOffset {
+				if blockEnd - cur < 8 {
+					return .Err(ZipError.New(.InvalidFormat, "zip: truncated ZIP64 local header offset"))
+				}
+				res.localHeaderOffset = try ReadI64LEChecked(data, cur, "ZIP64 local header offset")
+				res.hasLocalHeaderOffset = true
+				cur += 8
+			}
+			if needDisk {
+				if blockEnd - cur < 4 {
+					return .Err(ZipError.New(.InvalidFormat, "zip: truncated ZIP64 disk start number"))
+				}
+				res.diskStart = ReadU32LE(data, cur) as I64
+				res.hasDiskStart = true
+			}
+			return .Ok(res)
+		}
+		pos += fieldLen
+	}
+	if needUncomp || needComp || needOffset || needDisk {
+		return .Err(ZipError.New(.InvalidFormat, "zip: missing required ZIP64 extra field (0x0001)"))
+	}
+	.Ok(Zip64Extra{})
+}
+
+fun HasZip64ExtraBlock(data: List[U8], extraOff: I64, extraLen: I64) -> Bool ! ZipError {
+	if extraOff < 0 || extraLen < 0 || data.Len() - extraOff < extraLen {
+		return .Err(ZipError.New(.InvalidFormat, "zip: extra field bounds out of range"))
+	}
+	let extraEnd = extraOff + extraLen
+	var pos = extraOff
+	for extraEnd - pos >= 4 {
+		let headerId = ReadU16LE(data, pos)
+		let fieldLen = ReadU16LE(data, pos + 2) as I64
+		pos += 4
+		if extraEnd - pos < fieldLen {
+			return .Err(ZipError.New(.InvalidFormat, "zip: truncated extra field block"))
+		}
+		if headerId == EXTRA_ID_ZIP64 {
+			return .Ok(true)
+		}
+		pos += fieldLen
+	}
+	.Ok(false)
+}
+
+struct Zip64EocdInfo {
+	zip64EocdOffset: I64
+	totalEntries: I64
+	cdSize: I64
+	cdOffset: I64
+}
+
+fun ParseZip64Eocd(data: List[U8], eocdOff: I64) -> ?Zip64EocdInfo ! ZipError {
+	if eocdOff < ZIP64_LOCATOR_SIZE {
+		return .Ok(.None)
+	}
+	let locOff = eocdOff - ZIP64_LOCATOR_SIZE
+	if ReadU32LE(data, locOff) != SIG_ZIP64_EOCD_LOCATOR {
+		return .Ok(.None)
+	}
+
+	let eocd64Disk = ReadU32LE(data, locOff + 4) as I64
+	let eocd64Off = try ReadI64LEChecked(data, locOff + 8, "ZIP64 EOCD offset")
+	let totalDisks = ReadU32LE(data, locOff + 16) as I64
+	if eocd64Disk != 0 || totalDisks > 1 {
+		return .Err(ZipError.New(.InvalidFormat, "zip: multi-disk ZIP64 archives are not supported"))
+	}
+	if eocd64Off < 0 || locOff < eocd64Off || locOff - eocd64Off < ZIP64_EOCD_MIN_SIZE {
+		return .Err(ZipError.New(.InvalidFormat, "zip: ZIP64 EOCD offset out of range"))
+	}
+	if ReadU32LE(data, eocd64Off) != SIG_ZIP64_EOCD {
+		return .Err(ZipError.New(.InvalidFormat, "zip: invalid ZIP64 EOCD signature"))
+	}
+
+	let recordSize = try ReadI64LEChecked(data, eocd64Off + 4, "ZIP64 EOCD record size")
+	if recordSize < ZIP64_EOCD_FIXED_BODY || locOff - eocd64Off - 12 < recordSize {
+		return .Err(ZipError.New(.InvalidFormat, "zip: ZIP64 EOCD record size out of bounds"))
+	}
+
+	let diskNum = ReadU32LE(data, eocd64Off + 16) as I64
+	let cdDisk = ReadU32LE(data, eocd64Off + 20) as I64
+	if diskNum != 0 || cdDisk != 0 {
+		return .Err(ZipError.New(.InvalidFormat, "zip: multi-disk ZIP64 archives are not supported"))
+	}
+
+	let diskEntries = try ReadI64LEChecked(data, eocd64Off + 24, "ZIP64 disk entry count")
+	let totalEntries = try ReadI64LEChecked(data, eocd64Off + 32, "ZIP64 total entry count")
+	if diskEntries != totalEntries {
+		return .Err(ZipError.New(.InvalidFormat, "zip: ZIP64 disk/total entry count mismatch"))
+	}
+	let cdSize = try ReadI64LEChecked(data, eocd64Off + 40, "ZIP64 central directory size")
+	let cdOffset = try ReadI64LEChecked(data, eocd64Off + 48, "ZIP64 central directory offset")
+
+	.Ok(.Some(Zip64EocdInfo{
+		zip64EocdOffset: eocd64Off
+		totalEntries: totalEntries
+		cdSize: cdSize
+		cdOffset: cdOffset
+	}))
+}
+
+fun WriteZip64ExtraLfh(out: List[U8], uncompSize: I64, compSize: I64) {
+	WriteU16LE(out, EXTRA_ID_ZIP64)
+	WriteU16LE(out, 16 as U16)
+	WriteU64LE(out, uncompSize as U64)
+	WriteU64LE(out, compSize as U64)
+}
+
+fun WriteZip64ExtraCd(
+	out: List[U8],
+	needUncomp: Bool,
+	uncompSize: I64,
+	needComp: Bool,
+	compSize: I64,
+	needOffset: Bool,
+	localOffset: I64,
+) {
+	var bodyLen: I64 = 0
+	if needUncomp {
+		bodyLen += 8
+	}
+	if needComp {
+		bodyLen += 8
+	}
+	if needOffset {
+		bodyLen += 8
+	}
+	if bodyLen == 0 {
+		return
+	}
+	WriteU16LE(out, EXTRA_ID_ZIP64)
+	WriteU16LE(out, bodyLen as U16)
+	if needUncomp {
+		WriteU64LE(out, uncompSize as U64)
+	}
+	if needComp {
+		WriteU64LE(out, compSize as U64)
+	}
+	if needOffset {
+		WriteU64LE(out, localOffset as U64)
+	}
+}
+
+fun WriteZip64EocdAndLocator(out: List[U8], totalEntries: I64, cdSize: I64, cdOffset: I64) {
+	let zip64EocdOff = out.Len()
+	// ZIP64 End of Central Directory Record (56 bytes)
+	WriteU32LE(out, SIG_ZIP64_EOCD)
+	WriteU64LE(out, ZIP64_EOCD_FIXED_BODY as U64)
+	WriteU16LE(out, VERSION_NEEDED_ZIP64)
+	WriteU16LE(out, VERSION_NEEDED_ZIP64)
+	WriteU32LE(out, 0 as U32)
+	WriteU32LE(out, 0 as U32)
+	WriteU64LE(out, totalEntries as U64)
+	WriteU64LE(out, totalEntries as U64)
+	WriteU64LE(out, cdSize as U64)
+	WriteU64LE(out, cdOffset as U64)
+
+	// ZIP64 End of Central Directory Locator (20 bytes)
+	WriteU32LE(out, SIG_ZIP64_EOCD_LOCATOR)
+	WriteU32LE(out, 0 as U32)
+	WriteU64LE(out, zip64EocdOff as U64)
+	WriteU32LE(out, 1 as U32)
+}

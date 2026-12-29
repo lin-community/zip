@@ -1,0 +1,342 @@
+//! Streaming ZIP archive writer using Data Descriptors (general-purpose bit flag 0x0008) and ZIP64 support.
+
+import std.fs
+
+// Incremental IEEE 802.3 CRC-32 (polynomial 0xEDB88320) for zero-buffering streaming Store entries.
+const CRC32_POLY: U32 = 0xEDB88320 as U32
+const CRC32_INIT: U32 = 0xFFFFFFFF as U32
+
+fun MakeCrc32Table() -> List[U32] {
+	let tbl = List[U32].WithCapacity(256)
+	var i: U32 = 0 as U32
+	for i < 256 as U32 {
+		var c = i
+		var bit: I64 = 0
+		for bit < 8 {
+			if (c & (1 as U32)) != 0 as U32 {
+				c = (c >> 1) ^ CRC32_POLY
+			} else {
+				c = c >> 1
+			}
+			bit += 1
+		}
+		tbl.Push(c)
+		i += 1 as U32
+	}
+	tbl
+}
+
+@NoGC
+fun UpdateCrc32Table(table: List[U32], crc: U32, chunk: Slice[U8]) -> U32 {
+	var c = crc
+	var i: I64 = 0
+	let n = chunk.Len()
+	for i < n {
+		let idx = ((c ^ (chunk[i] as U32)) & (0xFF as U32)) as I64
+		c = table[idx] ^ (c >> 8)
+		i += 1
+	}
+	c
+}
+
+/// Streaming ZIP writer emitting Local File Headers with Data Descriptor bit (`0x0008`).
+///
+/// For `METHOD_STORE`, chunks are appended directly to the archive buffer while CRC-32 and byte counts
+/// are computed incrementally without holding a separate copy of the entry payload.
+/// Supports both standard 32-bit and ZIP64 64-bit Data Descriptors and Central Directory records.
+pub struct ZipStreamWriter {
+	buf: List[U8]
+	entries: List[PendingEntry]
+	comment: String
+	forceZip64: Bool
+	crcTable: List[U32]
+	active: Bool
+	activeName: String
+	activeMethod: U16
+	activeLocalOffset: I64
+	activeCrc: U32
+	activeCompSize: I64
+	activeUncompSize: I64
+	activeZip64: Bool
+	deflatePending: List[U8]
+	finished: Bool
+}
+
+def ZipStreamWriter {
+	/// Creates a new streaming ZIP writer (automatic ZIP64 upgrade if limits are exceeded).
+	pub fun New() -> ZipStreamWriter {
+		ZipStreamWriter{
+			buf: []
+			entries: []
+			comment: ""
+			forceZip64: false
+			crcTable: MakeCrc32Table()
+			active: false
+			activeName: ""
+			activeMethod: METHOD_STORE
+			activeLocalOffset: 0
+			activeCrc: CRC32_INIT
+			activeCompSize: 0
+			activeUncompSize: 0
+			activeZip64: false
+			deflatePending: []
+			finished: false
+		}
+	}
+
+	/// Creates a new streaming ZIP writer with ZIP64 mode forced for all entries and EOCD records.
+	pub fun NewZip64() -> ZipStreamWriter {
+		var w = ZipStreamWriter.New()
+		w.forceZip64 = true
+		w
+	}
+
+	/// Enables or disables forced ZIP64 emission.
+	pub fun SetForceZip64(var self, enabled: Bool) {
+		self.forceZip64 = enabled
+	}
+
+	/// Sets the archive-level comment written in the EOCD record.
+	pub fun SetComment(var self, comment: String) {
+		self.comment = comment
+	}
+
+	/// Begins a new streaming file entry, immediately writing its Local File Header with bit 3 (`0x0008`).
+	pub fun BeginEntry(var self, name: String, method: U16) -> Unit ! ZipError {
+		if self.finished {
+			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+		}
+		if self.active {
+			return .Err(ZipError.New(.InvalidFormat, "zip: previous streaming entry was not ended"))
+		}
+		let clean = try ValidateEntryName(name)
+		try ValidateEntryNameLength(clean)
+		if clean.EndsWith("/") {
+			return .Err(ZipError.New(.UnsafePath, "zip: file entry name must not end with '/': " + name))
+		}
+		if method != METHOD_STORE && method != METHOD_DEFLATE {
+			return .Err(ZipError.New(.UnsupportedMethod, "zip: unsupported compression method"))
+		}
+
+		let localOff = self.buf.Len()
+		let useZip64 = self.forceZip64 || localOff >= ZIP_U32_MAX
+		let extraLen: I64 = if useZip64 { 20 } else { 0 }
+		let needed = 30 + clean.Len() + extraLen
+		if I64_MAX - self.buf.Len() < needed {
+			return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+		}
+		let versionNeeded = if useZip64 {
+			VERSION_NEEDED_ZIP64
+		} else if method == METHOD_DEFLATE {
+			VERSION_NEEDED_DEFLATE
+		} else {
+			VERSION_NEEDED_STORE
+		}
+		let flags = FLAG_UTF8 | FLAG_DATA_DESCRIPTOR
+
+		self.buf.Reserve(needed)
+		WriteU32LE(self.buf, SIG_LOCAL_FILE)
+		WriteU16LE(self.buf, versionNeeded)
+		WriteU16LE(self.buf, flags)
+		WriteU16LE(self.buf, method)
+		WriteU16LE(self.buf, 0 as U16)
+		WriteU16LE(self.buf, 0 as U16)
+		// Per APPNOTE.TXT §4.3.9.2, CRC and sizes in LFH are 0 when bit 3 (data descriptor) is set.
+		WriteU32LE(self.buf, 0 as U32)
+		WriteU32LE(self.buf, 0 as U32)
+		WriteU32LE(self.buf, 0 as U32)
+		WriteU16LE(self.buf, clean.Len() as U16)
+		WriteU16LE(self.buf, extraLen as U16)
+		AppendStringBytes(self.buf, clean)
+		if useZip64 {
+			WriteZip64ExtraLfh(self.buf, 0, 0)
+		}
+
+		self.active = true
+		self.activeName = clean
+		self.activeMethod = method
+		self.activeLocalOffset = localOff
+		self.activeCrc = CRC32_INIT
+		self.activeCompSize = 0
+		self.activeUncompSize = 0
+		self.activeZip64 = useZip64
+		self.deflatePending.Clear()
+		.Ok(.())
+	}
+
+	/// Appends a chunk of bytes to the currently open streaming entry.
+	pub fun WriteChunk(var self, chunk: List[U8]) -> Unit ! ZipError {
+		self.WriteChunkSlice(chunk.AsSlice())
+	}
+
+	/// Appends a slice of bytes to the currently open streaming entry.
+	pub fun WriteChunkSlice(var self, chunk: Slice[U8]) -> Unit ! ZipError {
+		if self.finished {
+			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+		}
+		if !self.active {
+			return .Err(ZipError.New(.InvalidFormat, "zip: no active streaming entry"))
+		}
+		let n = chunk.Len()
+		if n == 0 {
+			return .Ok(.())
+		}
+		if I64_MAX - self.activeUncompSize < n {
+			return .Err(ZipError.New(.SizeMismatch, "zip: streaming entry uncompressed size overflow"))
+		}
+		self.activeCrc = UpdateCrc32Table(self.crcTable, self.activeCrc, chunk)
+		self.activeUncompSize += n
+
+		if self.activeMethod == METHOD_STORE {
+			if I64_MAX - self.buf.Len() < n {
+				return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+			}
+			self.buf.AppendSlice(chunk)
+			self.activeCompSize += n
+		} else {
+			if I64_MAX - self.deflatePending.Len() < n {
+				return .Err(ZipError.New(.SizeMismatch, "zip: deflate staging buffer overflow"))
+			}
+			self.deflatePending.AppendSlice(chunk)
+		}
+		.Ok(.())
+	}
+
+	/// Finalizes the currently open streaming entry and emits its trailing Data Descriptor (`0x08074B50`).
+	pub fun EndEntry(var self) -> Unit ! ZipError {
+		if self.finished {
+			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+		}
+		if !self.active {
+			return .Err(ZipError.New(.InvalidFormat, "zip: no active streaming entry to end"))
+		}
+
+		if self.activeMethod == METHOD_DEFLATE {
+			let compressed = Deflate(self.deflatePending)
+			if I64_MAX - self.buf.Len() < compressed.Len() {
+				return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+			}
+			self.buf.AppendAll(compressed)
+			self.activeCompSize = compressed.Len()
+			self.deflatePending.Clear()
+		}
+
+		let crc = self.activeCrc ^ CRC32_INIT
+		let needsZip64Sizes = self.activeCompSize >= ZIP_U32_MAX || self.activeUncompSize >= ZIP_U32_MAX
+		if needsZip64Sizes && !self.activeZip64 {
+			return .Err(ZipError.New(.SizeMismatch, "zip: streaming entry exceeded 4GiB without ZIP64 mode enabled"))
+		}
+
+		let ddSize: I64 = if self.activeZip64 { 24 } else { 16 }
+		if I64_MAX - self.buf.Len() < ddSize {
+			return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+		}
+		self.buf.Reserve(ddSize)
+		WriteU32LE(self.buf, SIG_DATA_DESCRIPTOR)
+		WriteU32LE(self.buf, crc)
+		if self.activeZip64 {
+			WriteU64LE(self.buf, self.activeCompSize as U64)
+			WriteU64LE(self.buf, self.activeUncompSize as U64)
+		} else {
+			WriteU32LE(self.buf, self.activeCompSize as U32)
+			WriteU32LE(self.buf, self.activeUncompSize as U32)
+		}
+
+		let entryIsZip64 = self.activeZip64 || self.activeLocalOffset >= ZIP_U32_MAX
+		self.entries.Push(PendingEntry{
+			name: self.activeName
+			method: self.activeMethod
+			crc32: crc
+			compressedSize: self.activeCompSize
+			uncompressedSize: self.activeUncompSize
+			flags: FLAG_UTF8 | FLAG_DATA_DESCRIPTOR
+			localHeaderOffset: self.activeLocalOffset
+			externalAttr: 0 as U32
+			isZip64: entryIsZip64
+		})
+
+		self.active = false
+		self.activeName = ""
+		self.activeCrc = CRC32_INIT
+		self.activeCompSize = 0
+		self.activeUncompSize = 0
+		self.activeZip64 = false
+		.Ok(.())
+	}
+
+	/// Adds a directory entry (stored with a trailing `/`).
+	pub fun AddDir(var self, name: String) -> Unit ! ZipError {
+		if self.finished {
+			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+		}
+		if self.active {
+			return .Err(ZipError.New(.InvalidFormat, "zip: cannot add directory while streaming entry is open"))
+		}
+		let withSlash = if name.EndsWith("/") { name } else { name + "/" }
+		let clean = try ValidateEntryName(withSlash)
+		try ValidateEntryNameLength(clean)
+		let localOff = self.buf.Len()
+		let useZip64 = self.forceZip64 || localOff >= ZIP_U32_MAX
+		let extraLen: I64 = if useZip64 { 20 } else { 0 }
+		let needed = 30 + clean.Len() + extraLen
+		if I64_MAX - self.buf.Len() < needed {
+			return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+		}
+		let versionNeeded = if useZip64 {
+			VERSION_NEEDED_ZIP64
+		} else {
+			VERSION_NEEDED_STORE
+		}
+
+		self.buf.Reserve(needed)
+		WriteU32LE(self.buf, SIG_LOCAL_FILE)
+		WriteU16LE(self.buf, versionNeeded)
+		WriteU16LE(self.buf, FLAG_UTF8)
+		WriteU16LE(self.buf, METHOD_STORE)
+		WriteU16LE(self.buf, 0 as U16)
+		WriteU16LE(self.buf, 0 as U16)
+		WriteU32LE(self.buf, 0 as U32)
+		WriteU32LE(self.buf, 0 as U32)
+		WriteU32LE(self.buf, 0 as U32)
+		WriteU16LE(self.buf, clean.Len() as U16)
+		WriteU16LE(self.buf, extraLen as U16)
+		AppendStringBytes(self.buf, clean)
+		if useZip64 {
+			WriteZip64ExtraLfh(self.buf, 0, 0)
+		}
+
+		self.entries.Push(PendingEntry{
+			name: clean
+			method: METHOD_STORE
+			crc32: 0 as U32
+			compressedSize: 0
+			uncompressedSize: 0
+			flags: FLAG_UTF8
+			localHeaderOffset: localOff
+			externalAttr: 0x10 as U32
+			isZip64: useZip64
+		})
+		.Ok(.())
+	}
+
+	/// Finalizes the streaming archive, writing Central Directory, optional ZIP64 EOCD/Locator, and EOCD.
+	pub fun Finish(var self) -> List[U8] ! ZipError {
+		if self.finished {
+			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+		}
+		if self.active {
+			return .Err(ZipError.New(.InvalidFormat, "zip: cannot finish archive with an open streaming entry"))
+		}
+		self.finished = true
+		FinalizeArchiveBuffer(self.buf, self.entries, self.comment, self.forceZip64)
+	}
+
+	/// Finalizes the streaming archive and writes it to `filePath` on disk.
+	pub fun WriteToFile(var self, filePath: String) -> Unit ! ZipError {
+		let bytes = try self.Finish()
+		match fs.WriteBytes(filePath, bytes.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(ZipError.New(.IoError, "zip: failed to write archive file: " + e.ToString()))
+		}
+	}
+}

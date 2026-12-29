@@ -9,11 +9,11 @@ Pure-Lin ZIP archive reader and writer library for the [Lin](https://github.com/
 - **Store & Deflate**: Full support for compression method `0` (Store) and method `8` (RFC 1951 Deflate).
   - Delegates raw DEFLATE compression/decompression and IEEE 802.3 CRC-32 to the pure-Lin `lin-community/gzip` codec via thin wrappers (`Deflate`, `Inflate`, `InflateWithLimit`, `Crc32Bytes`).
   - Supports inflating stored (`BTYPE=0`), fixed Huffman (`BTYPE=1`), and dynamic Huffman (`BTYPE=2`) blocks, with bounded output enforced incrementally against decompression bombs.
-- **Archive Reading**: Parses End of Central Directory (EOCD), Central Directory File Headers, Local File Headers, entry metadata, and verifies uncompressed size and IEEE 802.3 CRC-32 checksums.
-- **Safe Extraction (Zip Slip Protection)**: Validates all entry paths before touching the filesystem, rejecting empty paths, null bytes, control characters, absolute paths (`/` or `\`), Windows drive prefixes (`C:`), colons, `..` traversal components, Windows trailing spaces/dots, reserved device names (`CON`, `NUL`, `COM1..9`, `LPT1..9`, ...), and symbolic-link entries. Local-file-header names, CRCs, and sizes are cross-checked against the Central Directory.
-- **Decompression Bomb Limits**: `Inflate`, `ReadEntry`, and `ExtractTo` default to a 256 MiB per-entry uncompressed cap; use `InflateWithLimit` / `ReadEntryWithLimit` for custom limits. Writer APIs return errors instead of truncating names over 65535 bytes or offsets/sizes over 32 bits.
-- **Archive Writing**: Builds valid ZIP archives in memory or directly to disk with Store/Deflate entries, directory entries, UTF-8 filename flags, CRC-32, Central Directory, and EOCD comments.
-- **Pure-Lin Boundary**: No FFI, no native libraries; all dependencies are pure-Lin packages (see [Dependencies](#dependencies--依赖)).
+- **ZIP64 Support**: Full parsing and writing of ZIP64 Extended Information extra fields (`0x0001`), ZIP64 End of Central Directory Record (`0x06064B50`), and ZIP64 End of Central Directory Locator (`0x07064B50`), with automatic upgrade beyond 32-bit sizes/offsets or 65,535 entries and explicit `Writer.NewZip64()` / `SetForceZip64(true)` support.
+- **Streaming Writer (`ZipStreamWriter`)**: Emits Local File Headers with general-purpose bit flag `0x0008` and trailing Data Descriptors (`0x08074B50`, 32-bit or ZIP64 64-bit), computing IEEE 802.3 CRC-32 incrementally across `WriteChunk` / `WriteChunkSlice` calls with zero entry-level buffering for `METHOD_STORE`.
+- **Archive Reading**: Parses EOCD, ZIP64 EOCD/Locator, Central Directory File Headers, Local File Headers, trailing Data Descriptors, entry metadata (32-bit and 64-bit), and verifies uncompressed size and IEEE 802.3 CRC-32 checksums.
+- **Safe Extraction & Zip-Bomb Protection**: Validates all entry paths before touching the filesystem (rejecting empty paths, NUL/control bytes including `0x7F`, absolute/UNC paths, Windows drive prefixes, colons, `..` traversal, Windows trailing spaces/dots, reserved device names, and symlinks) and enforces configurable `SecurityLimits` (`maxEntries`, `maxEntryBytes`, `maxTotalBytes`, `maxCompressionRatio` with `Archive.OpenWithLimits`, `ReadEntrySecure`, `ExtractToSecure`, and `ValidateCompressionRatio`).
+- **Pure-Lin Boundary**: No FFI, no `unsafe`, no native libraries; all dependencies are pure-Lin packages (see [Dependencies](#dependencies--依赖)).
 
 ## Dependencies / 依赖
 
@@ -92,12 +92,13 @@ pub fun Main() -> I64 {
 ## API Overview / API 概览
 
 - `METHOD_STORE`, `METHOD_DEFLATE`: Compression method constants (`0`, `8`).
-- `Writer`: `New`, `SetComment`, `AddStore`, `AddDeflate`, `AddBytes`, `AddText`, `AddDir`, `Finish`, `WriteToFile`.
-- `Archive`: `Open`, `OpenFile`, `Entries`, `EntryNames`, `Comment`, `Find`, `ReadEntry`, `ReadEntryWithLimit`, `Read`, `ReadText`, `ExtractTo`.
-- `Entry`: `name`, `method`, `crc32`, `compressedSize`, `uncompressedSize`, `modTime`, `modDate`, `flags`, `externalAttr`, `localHeaderOffset`, `comment`, `IsDir`, `MethodName`.
-- `ValidateEntryName`, `SafeExtractPath`: Zip Slip / path traversal validators.
-- `Deflate`, `Inflate`, `InflateWithLimit`, `Crc32Bytes`, `BytesToString`, `StringToBytes`: Low-level helpers (DEFLATE/CRC wrappers delegate to `lin-community/gzip`; negative inflate limits return `InvalidFormat`, over-limit output maps to `SizeMismatch`, other stream errors map to `CorruptDeflate`).
-- `ZipError`, `ZipErrorKind`: Structured error reporting (`InvalidFormat`, `UnsupportedMethod`, `CrcMismatch`, `SizeMismatch`, `CorruptDeflate`, `UnsafePath`, `EntryNotFound`, `IoError`).
+- `Writer`: `New`, `NewZip64`, `SetForceZip64`, `SetComment`, `AddStore`, `AddDeflate`, `AddBytes`, `AddText`, `AddDir`, `Finish`, `WriteToFile`.
+- `ZipStreamWriter`: `New`, `NewZip64`, `SetForceZip64`, `SetComment`, `BeginEntry`, `WriteChunk`, `WriteChunkSlice`, `EndEntry`, `AddDir`, `Finish`, `WriteToFile`.
+- `Archive`: `Open`, `OpenWithLimits`, `OpenFile`, `IsZip64`, `Entries`, `EntryNames`, `TotalUncompressedBytes`, `Comment`, `Find`, `ReadEntry`, `ReadEntryWithLimit`, `ReadEntrySecure`, `Read`, `ReadText`, `ExtractTo`, `ExtractToWithLimits`, `ExtractToSecure`.
+- `Entry`: `name`, `method`, `crc32`, `compressedSize`, `uncompressedSize`, `compressedSize64`, `uncompressedSize64`, `localHeaderOffset64`, `isZip64`, `modTime`, `modDate`, `flags`, `externalAttr`, `localHeaderOffset`, `comment`, `IsDir`, `IsSymlink`, `CompressedSize64`, `UncompressedSize64`, `LocalHeaderOffset64`, `MethodName`.
+- `SecurityLimits` & Guards: `SecurityLimits.Default()`, `ValidateCompressionRatio`, `ValidateEntryName`, `SafeExtractPath`.
+- `Deflate`, `Inflate`, `InflateWithLimit`, `Crc32Bytes`, `BytesToString`, `StringToBytes`: Low-level helpers.
+- `ZipError`, `ZipErrorKind`: Structured error reporting (`InvalidFormat`, `UnsupportedMethod`, `CrcMismatch`, `SizeMismatch`, `CorruptDeflate`, `UnsafePath`, `EntryNotFound`, `IoError`, `ZipBomb`).
 
 ## Development / 开发与测试
 

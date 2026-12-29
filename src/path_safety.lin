@@ -94,7 +94,7 @@ pub fun ValidateEntryName(name: String) -> String ! ZipError {
 			if b == 0 {
 				return .Err(ZipError.New(.UnsafePath, "zip: null byte in entry name"))
 			}
-			if b < 32 {
+			if b < 32 || b == 127 as U8 {
 				return .Err(ZipError.New(.UnsafePath, "zip: control character in entry name"))
 			}
 			if b == b'/' || b == b'\\' {
@@ -148,6 +148,13 @@ pub fun ValidateEntryName(name: String) -> String ! ZipError {
 
 /// Joins `destDir` with a validated ZIP `entryName`, guaranteeing the result stays inside `destDir`.
 pub fun SafeExtractPath(destDir: String, entryName: String) -> String ! ZipError {
+	var di: I64 = 0
+	for di < destDir.Len() {
+		if destDir.ByteAt(di) == 0 as U8 {
+			return .Err(ZipError.New(.UnsafePath, "zip: null byte in destination directory"))
+		}
+		di += 1
+	}
 	let clean = try ValidateEntryName(entryName)
 	var trimmed = clean
 	if trimmed.EndsWith("/") {
