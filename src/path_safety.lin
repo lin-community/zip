@@ -31,31 +31,7 @@ fun SegmentEqualsIgnoreCase(seg: String, len: I64, lit: String) -> Bool {
 /// Returns `true` for Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`),
 /// including forms with an extension/trailing spaces that Win32 still normalizes to the device name.
 fun IsWindowsReservedName(seg: String) -> Bool {
-	var stemLen = seg.Len()
-	var i: I64 = 0
-	for i < seg.Len() {
-		if seg.ByteAt(i) == b'.' {
-			stemLen = i
-			break
-		}
-		i += 1
-	}
-	for stemLen > 0 && seg.ByteAt(stemLen - 1) == b' ' {
-		stemLen -= 1
-	}
-	if stemLen == 3 {
-		return SegmentEqualsIgnoreCase(seg, stemLen, "CON") ||
-			SegmentEqualsIgnoreCase(seg, stemLen, "PRN") ||
-			SegmentEqualsIgnoreCase(seg, stemLen, "AUX") ||
-			SegmentEqualsIgnoreCase(seg, stemLen, "NUL")
-	}
-	if stemLen == 4 {
-		if SegmentEqualsIgnoreCase(seg.Slice(0, 3), 3, "COM") || SegmentEqualsIgnoreCase(seg.Slice(0, 3), 3, "LPT") {
-			let d = seg.ByteAt(3)
-			return d >= b'1' && d <= b'9'
-		}
-	}
-	false
+	IsWindowsReservedRange(seg, 0, seg.Len())
 }
 
 /// Returns `true` if `seg = name[start..end)` is a Windows reserved device name.
@@ -93,6 +69,26 @@ fun IsWindowsReservedRange(name: String, start: I64, end: I64) -> Bool {
 	false
 }
 
+@Inline
+@NoGC
+fun IsCleanSegment(name: String, start: I64, end: I64) -> Bool {
+	let segLen = end - start
+	if segLen <= 0 {
+		return false
+	}
+	let last = name.ByteAt(end - 1)
+	if last == b' ' || last == b'.' {
+		return false
+	}
+	if segLen == 1 && name.ByteAt(start) == b'.' {
+		return false
+	}
+	if segLen == 2 && name.ByteAt(start) == b'.' && name.ByteAt(start + 1) == b'.' {
+		return false
+	}
+	!IsWindowsReservedRange(name, start, end)
+}
+
 /// Zero-alloc `@NoGC` fast check returning `true` iff `name` is already a clean, safe, normalized
 /// relative ZIP path with `/` separators requiring zero rewrites.
 @NoGC
@@ -108,122 +104,91 @@ fun IsCleanNormalizedSafeName(name: String) -> Bool {
 	var segStart: I64 = 0
 	var segCount: I64 = 0
 	var i: I64 = 0
-	for i <= n {
-		let atEnd = i == n
-		var isSlash = false
-		if !atEnd {
-			let b = name.ByteAt(i)
-			if b < 32u8 || b == 127u8 || b == b'\\' || b == b':' {
+	for i < n {
+		let b = name.ByteAt(i)
+		if b < 32u8 || b == 127u8 || b == b'\\' || b == b':' {
+			return false
+		}
+		if b == b'/' {
+			if !IsCleanSegment(name, segStart, i) {
 				return false
 			}
-			if b == b'/' {
-				isSlash = true
-			}
-		}
-		if atEnd || isSlash {
-			let segLen = i - segStart
-			if segLen == 0 {
-				// Only a single trailing '/' on a non-empty path is allowed without normalization.
-				if !(atEnd && segCount > 0) {
-					return false
-				}
-			} else {
-				let last = name.ByteAt(i - 1)
-				if last == b' ' || last == b'.' {
-					return false
-				}
-				if segLen == 1 && name.ByteAt(segStart) == b'.' {
-					return false
-				}
-				if segLen == 2 && name.ByteAt(segStart) == b'.' && name.ByteAt(segStart + 1) == b'.' {
-					return false
-				}
-				if IsWindowsReservedRange(name, segStart, i) {
-					return false
-				}
-				segCount += 1
-			}
+			segCount += 1
 			segStart = i + 1
 		}
 		i += 1
 	}
-	segCount > 0
+	if segStart == n {
+		return segCount > 0
+	}
+	IsCleanSegment(name, segStart, n)
 }
 
-/// Validates a ZIP entry path and returns a clean relative path using `/` separators.
-///
-/// Rejects empty paths, null bytes, control characters, absolute paths (leading `/` or `\`),
-/// Windows drive prefixes (such as `C:`), and any `..` traversal component.
-pub fun ValidateEntryName(name: String) -> String ! ZipError {
-	if IsCleanNormalizedSafeName(name) {
-		return .Ok(name)
+@Cold
+fun ValidateSlowSegment(name: String, seg: String, segments: List[String]) -> Unit ! ZipError {
+	if seg == ".." {
+		return .Err(ZipErr(.UnsafePath, "zip: path traversal component '..' not allowed: " + name))
 	}
+	if seg.Contains(":") {
+		return .Err(ZipErr(.UnsafePath, "zip: colon not allowed in path component: " + name))
+	}
+	if seg == "." {
+		return .Ok(.())
+	}
+	let last = seg.ByteAt(seg.Len() - 1)
+	if last == b' ' || last == b'.' {
+		return .Err(ZipErr(.UnsafePath, "zip: path component has trailing space or dot: " + name))
+	}
+	if IsWindowsReservedName(seg) {
+		return .Err(ZipErr(.UnsafePath, "zip: reserved Windows device name not allowed: " + name))
+	}
+	segments.Push(seg)
+	.Ok(.())
+}
+
+@Cold
+fun ValidateEntryNameSlow(name: String) -> String ! ZipError {
 	let n = name.Len()
 	if n == 0 {
-		return .Err(ZipError.New(.UnsafePath, "zip: empty entry name"))
+		return .Err(ZipErr(.UnsafePath, "zip: empty entry name"))
 	}
 
 	// Reject leading path separators (absolute or UNC paths).
 	let first = name.ByteAt(0)
 	if first == b'/' || first == b'\\' {
-		return .Err(ZipError.New(.UnsafePath, "zip: absolute path not allowed: " + name))
+		return .Err(ZipErr(.UnsafePath, "zip: absolute path not allowed: " + name))
 	}
 
 	// Reject Windows drive letter prefix such as `C:` or `C:/foo`.
 	if n >= 2 && IsAsciiAlpha(first) && name.ByteAt(1) == b':' {
-		return .Err(ZipError.New(.UnsafePath, "zip: drive prefix not allowed: " + name))
+		return .Err(ZipErr(.UnsafePath, "zip: drive prefix not allowed: " + name))
 	}
 
 	let isDir = name.ByteAt(n - 1) == b'/' || name.ByteAt(n - 1) == b'\\'
-
-	// Scan bytes for null/control characters and split into normalized segments.
 	let segments: List[String] = []
 	var segStart: I64 = 0
 	var i: I64 = 0
-	for i <= n {
-		var isSep = false
-		if i == n {
-			isSep = true
-		} else {
-			let b = name.ByteAt(i)
-			if b == 0 {
-				return .Err(ZipError.New(.UnsafePath, "zip: null byte in entry name"))
-			}
-			if b < 32 || b == 127 as U8 {
-				return .Err(ZipError.New(.UnsafePath, "zip: control character in entry name"))
-			}
-			if b == b'/' || b == b'\\' {
-				isSep = true
-			}
+	for i < n {
+		let b = name.ByteAt(i)
+		if b == 0u8 {
+			return .Err(ZipErr(.UnsafePath, "zip: null byte in entry name"))
 		}
-
-		if isSep {
+		if b < 32u8 || b == 127u8 {
+			return .Err(ZipErr(.UnsafePath, "zip: control character in entry name"))
+		}
+		if b == b'/' || b == b'\\' {
 			if i > segStart {
-				let seg = name.Slice(segStart, i)
-				if seg == ".." {
-					return .Err(ZipError.New(.UnsafePath, "zip: path traversal component '..' not allowed: " + name))
-				}
-				if seg.Contains(":") {
-					return .Err(ZipError.New(.UnsafePath, "zip: colon not allowed in path component: " + name))
-				}
-				if seg != "." {
-					let last = seg.ByteAt(seg.Len() - 1)
-					if last == b' ' || last == b'.' {
-						return .Err(ZipError.New(.UnsafePath, "zip: path component has trailing space or dot: " + name))
-					}
-					if IsWindowsReservedName(seg) {
-						return .Err(ZipError.New(.UnsafePath, "zip: reserved Windows device name not allowed: " + name))
-					}
-					segments.Push(seg)
-				}
+				try ValidateSlowSegment(name, name.Slice(segStart, i), segments)
 			}
 			segStart = i + 1
 		}
 		i += 1
 	}
-
+	if n > segStart {
+		try ValidateSlowSegment(name, name.Slice(segStart, n), segments)
+	}
 	if segments.Len() == 0 {
-		return .Err(ZipError.New(.UnsafePath, "zip: entry name resolves to empty path: " + name))
+		return .Err(ZipErr(.UnsafePath, "zip: entry name resolves to empty path: " + name))
 	}
 
 	let sb = StringBuilder.New()
@@ -241,12 +206,23 @@ pub fun ValidateEntryName(name: String) -> String ! ZipError {
 	.Ok(sb.Build())
 }
 
+/// Validates a ZIP entry path and returns a clean relative path using `/` separators.
+///
+/// Rejects empty paths, null bytes, control characters, absolute paths (leading `/` or `\`),
+/// Windows drive prefixes (such as `C:`), and any `..` traversal component.
+pub fun ValidateEntryName(name: String) -> String ! ZipError {
+	if IsCleanNormalizedSafeName(name) {
+		return .Ok(name)
+	}
+	ValidateEntryNameSlow(name)
+}
+
 /// Joins `destDir` with a validated ZIP `entryName`, guaranteeing the result stays inside `destDir`.
 pub fun SafeExtractPath(destDir: String, entryName: String) -> String ! ZipError {
 	var di: I64 = 0
 	for di < destDir.Len() {
-		if destDir.ByteAt(di) == 0 as U8 {
-			return .Err(ZipError.New(.UnsafePath, "zip: null byte in destination directory"))
+		if destDir.ByteAt(di) == 0u8 {
+			return .Err(ZipErr(.UnsafePath, "zip: null byte in destination directory"))
 		}
 		di += 1
 	}
@@ -261,6 +237,9 @@ pub fun SafeExtractPath(destDir: String, entryName: String) -> String ! ZipError
 	var base = destDir
 	for base.Len() > 1 && (base.ByteAt(base.Len() - 1) == b'/' || base.ByteAt(base.Len() - 1) == b'\\') {
 		base = base.Slice(0, base.Len() - 1)
+	}
+	if base == "/" {
+		return .Ok("/" + trimmed)
 	}
 	.Ok(base + "/" + trimmed)
 }

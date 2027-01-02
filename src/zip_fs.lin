@@ -9,17 +9,45 @@ fun GuardZipExtractionDestination(destDir: String) -> Unit ! ZipError {
 	match fs.Lstat(destDir) {
 		.Ok(m) => {
 			if m.isSymlink {
-				return .Err(ZipError.New(.UnsafePath, "zip: destination directory cannot be a symlink: " + destDir))
+				return .Err(ZipErr(.UnsafePath, "zip: destination directory cannot be a symlink: " + destDir))
 			}
 			if !m.isDir {
-				return .Err(ZipError.New(.IoError, "zip: destination path exists and is not a directory: " + destDir))
+				return .Err(ZipErr(.IoError, "zip: destination path exists and is not a directory: " + destDir))
 			}
 		}
 		.Err(e) => {
 			if e.kind != .NotFound {
-				return .Err(ZipError.New(.IoError, "zip: failed to inspect destination directory: " + e.ToString()))
+				return .Err(ZipErr(.IoError, "zip: failed to inspect destination directory: " + e.ToString()))
 			}
 		}
+	}
+	.Ok(.())
+}
+
+fun CheckExtractionComponentLstat(full: String, rel: String, isLast: Bool, isDirectory: Bool) -> Unit ! ZipError {
+	let m = match fs.Lstat(full) {
+		.Ok(meta) => meta
+		.Err(e) => {
+			if e.kind == .NotFound {
+				return .Ok(.())
+			}
+			return .Err(ZipErr(.IoError, "zip: failed to inspect extraction target " + rel + ": " + e.ToString()))
+		}
+	}
+	if m.isSymlink {
+		return .Err(ZipErr(.UnsafePath, "zip: refusing to traverse or overwrite existing symlink: " + rel))
+	}
+	if !isLast {
+		if !m.isDir {
+			return .Err(ZipErr(.IoError, "zip: existing non-directory component blocks extraction: " + rel))
+		}
+		return .Ok(.())
+	}
+	if isDirectory && !m.isDir {
+		return .Err(ZipErr(.IoError, "zip: existing non-directory blocks directory entry: " + rel))
+	}
+	if !isDirectory && m.isDir {
+		return .Err(ZipErr(.IoError, "zip: existing directory blocks file entry: " + rel))
 	}
 	.Ok(.())
 }
@@ -39,34 +67,23 @@ fun GuardZipExtractionTarget(destDir: String, cleanName: String, isDirectory: Bo
 		}
 		if next > pos {
 			let rel = trimmed.Slice(0, next)
-			let isLast = next >= n
 			let full = try SafeExtractPath(destDir, rel)
-			match fs.Lstat(full) {
-				.Ok(m) => {
-					if m.isSymlink {
-						return .Err(ZipError.New(.UnsafePath, "zip: refusing to traverse or overwrite existing symlink: " + rel))
-					}
-					if isLast {
-						if isDirectory && !m.isDir {
-							return .Err(ZipError.New(.IoError, "zip: existing non-directory blocks directory entry: " + rel))
-						}
-						if !isDirectory && m.isDir {
-							return .Err(ZipError.New(.IoError, "zip: existing directory blocks file entry: " + rel))
-						}
-					} else if !m.isDir {
-						return .Err(ZipError.New(.IoError, "zip: existing non-directory component blocks extraction: " + rel))
-					}
-				}
-				.Err(e) => {
-					if e.kind != .NotFound {
-						return .Err(ZipError.New(.IoError, "zip: failed to inspect extraction target " + rel + ": " + e.ToString()))
-					}
-				}
-			}
+			try CheckExtractionComponentLstat(full, rel, next >= n, isDirectory)
 		}
 		pos = next + 1
 	}
 	.Ok(.())
+}
+
+fun EnsureParentDir(targetPath: String) -> Unit ! ZipError {
+	let parent = path.Path.New(targetPath).Dir().ToString()
+	if parent == "" || parent == "." {
+		return .Ok(.())
+	}
+	match fs.EnsureDir(parent) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(ZipErr(.IoError, "zip: failed to create parent dir: " + e.ToString()))
+	}
 }
 
 def Archive {
@@ -74,7 +91,7 @@ def Archive {
 	pub fun OpenFile(filePath: String) -> Archive ! ZipError {
 		let raw = match fs.ReadBytes(filePath) {
 			.Ok(b) => b
-			.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to read file: " + e.ToString()))
+			.Err(e) => return .Err(ZipErr(.IoError, "zip: failed to read file: " + e.ToString()))
 		}
 		Archive.Open(raw)
 	}
@@ -93,36 +110,53 @@ def Archive {
 	pub fun ExtractToSecure(self, destDir: String, limits: SecurityLimits) -> List[String] ! ZipError {
 		try limits.Validate()
 		if self.entries.Len() > limits.maxEntries {
-			return .Err(ZipError.New(.ZipBomb, "zip: archive entry count exceeds configured limit"))
+			return .Err(ZipErr(.ZipBomb, "zip: archive entry count exceeds configured limit"))
 		}
 
 		let cleanNames = List[String].WithCapacity(self.entries.Len())
 		var totalDeclared: I64 = 0
+		var totalCompressed: I64 = 0
 		var i: I64 = 0
 		for i < self.entries.Len() {
 			let entry = self.entries[i]
 			if !limits.allowSymlinks && entry.IsSymlink() {
-				return .Err(ZipError.New(.UnsafePath, "zip: symbolic link entry is not extracted: " + entry.name))
+				return .Err(ZipErr(.UnsafePath, "zip: symbolic link entry is not extracted: " + entry.name))
 			}
 			let clean = try ValidateEntryName(entry.name)
 			let declared = entry.UncompressedSize64()
 			let comp = entry.CompressedSize64()
+			if declared < 0 {
+				return .Err(ZipErr(.InvalidFormat, "zip: negative entry uncompressed size"))
+			}
 			if declared > limits.maxEntryBytes {
-				return .Err(ZipError.New(.ZipBomb, "zip: entry exceeds configured uncompressed size limit: " + entry.name))
+				return .Err(ZipErr(.ZipBomb, "zip: entry exceeds configured uncompressed size limit: " + entry.name))
 			}
 			if limits.maxTotalBytes - totalDeclared < declared {
-				return .Err(ZipError.New(.ZipBomb, "zip: archive exceeds configured total uncompressed size limit"))
+				return .Err(ZipErr(.ZipBomb, "zip: archive exceeds configured total uncompressed size limit"))
 			}
 			try ValidateCompressionRatio(comp, declared, limits.maxCompressionRatio, limits.minRatioCheckBytes)
 			totalDeclared += declared
+			if I64_MAX - totalCompressed < comp {
+				totalCompressed = I64_MAX
+			} else {
+				totalCompressed += comp
+			}
 			cleanNames.Push(clean)
 			i += 1
+		}
+		if totalCompressed > self.data.Len() {
+			try ValidateCompressionRatio(
+				self.data.Len(),
+				totalDeclared,
+				limits.maxCompressionRatio,
+				limits.minRatioCheckBytes,
+			)
 		}
 
 		try GuardZipExtractionDestination(destDir)
 		match fs.EnsureDir(destDir) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create destination dir: " + e.ToString()))
+			.Err(e) => return .Err(ZipErr(.IoError, "zip: failed to create destination dir: " + e.ToString()))
 		}
 
 		var totalActual: I64 = 0
@@ -136,24 +170,18 @@ def Archive {
 			if clean.EndsWith("/") {
 				match fs.EnsureDir(targetPath) {
 					.Ok(_) => {}
-					.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create directory: " + e.ToString()))
+					.Err(e) => return .Err(ZipErr(.IoError, "zip: failed to create directory: " + e.ToString()))
 				}
 			} else {
-				let parent = path.Path.New(targetPath).Dir().ToString()
-				if parent != "" && parent != "." {
-					match fs.EnsureDir(parent) {
-						.Ok(_) => {}
-						.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create parent dir: " + e.ToString()))
-					}
-				}
+				try EnsureParentDir(targetPath)
 				let data = try self.ReadEntrySecure(entry, limits)
 				if limits.maxTotalBytes - totalActual < data.Len() {
-					return .Err(ZipError.New(.ZipBomb, "zip: extracted bytes exceed configured total uncompressed size limit"))
+					return .Err(ZipErr(.ZipBomb, "zip: extracted bytes exceed configured total uncompressed size limit"))
 				}
 				totalActual += data.Len()
 				match fs.WriteBytes(targetPath, data.AsSlice()) {
 					.Ok(_) => {}
-					.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to write extracted file: " + e.ToString()))
+					.Err(e) => return .Err(ZipErr(.IoError, "zip: failed to write extracted file: " + e.ToString()))
 				}
 			}
 			i += 1
@@ -174,7 +202,7 @@ def Archive {
 		maxTotalBytes: I64,
 	) -> List[String] ! ZipError {
 		if maxEntryBytes < 0 || maxTotalBytes < 0 {
-			return .Err(ZipError.New(.InvalidFormat, "zip: extraction size limit cannot be negative"))
+			return .Err(ZipErr(.InvalidFormat, "zip: extraction size limit cannot be negative"))
 		}
 
 		// Pre-validate every entry path and size budget before touching the filesystem.
@@ -184,15 +212,18 @@ def Archive {
 		for i < self.entries.Len() {
 			let entry = self.entries[i]
 			if entry.IsSymlink() {
-				return .Err(ZipError.New(.UnsafePath, "zip: symbolic link entry is not extracted: " + entry.name))
+				return .Err(ZipErr(.UnsafePath, "zip: symbolic link entry is not extracted: " + entry.name))
 			}
 			let clean = try ValidateEntryName(entry.name)
 			let declared = entry.UncompressedSize64()
+			if declared < 0 {
+				return .Err(ZipErr(.InvalidFormat, "zip: negative entry uncompressed size"))
+			}
 			if declared > maxEntryBytes {
-				return .Err(ZipError.New(.SizeMismatch, "zip: entry exceeds configured uncompressed size limit: " + entry.name))
+				return .Err(ZipErr(.SizeMismatch, "zip: entry exceeds configured uncompressed size limit: " + entry.name))
 			}
 			if maxTotalBytes - totalDeclared < declared {
-				return .Err(ZipError.New(.SizeMismatch, "zip: archive exceeds configured total uncompressed size limit"))
+				return .Err(ZipErr(.SizeMismatch, "zip: archive exceeds configured total uncompressed size limit"))
 			}
 			totalDeclared += declared
 			cleanNames.Push(clean)
@@ -202,7 +233,7 @@ def Archive {
 		try GuardZipExtractionDestination(destDir)
 		match fs.EnsureDir(destDir) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create destination dir: " + e.ToString()))
+			.Err(e) => return .Err(ZipErr(.IoError, "zip: failed to create destination dir: " + e.ToString()))
 		}
 
 		var totalActual: I64 = 0
@@ -216,24 +247,18 @@ def Archive {
 			if clean.EndsWith("/") {
 				match fs.EnsureDir(targetPath) {
 					.Ok(_) => {}
-					.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create directory: " + e.ToString()))
+					.Err(e) => return .Err(ZipErr(.IoError, "zip: failed to create directory: " + e.ToString()))
 				}
 			} else {
-				let parent = path.Path.New(targetPath).Dir().ToString()
-				if parent != "" && parent != "." {
-					match fs.EnsureDir(parent) {
-						.Ok(_) => {}
-						.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to create parent dir: " + e.ToString()))
-					}
-				}
+				try EnsureParentDir(targetPath)
 				let data = try self.ReadEntryWithLimit(entry, maxEntryBytes)
 				if maxTotalBytes - totalActual < data.Len() {
-					return .Err(ZipError.New(.SizeMismatch, "zip: extracted bytes exceed configured total uncompressed size limit"))
+					return .Err(ZipErr(.SizeMismatch, "zip: extracted bytes exceed configured total uncompressed size limit"))
 				}
 				totalActual += data.Len()
 				match fs.WriteBytes(targetPath, data.AsSlice()) {
 					.Ok(_) => {}
-					.Err(e) => return .Err(ZipError.New(.IoError, "zip: failed to write extracted file: " + e.ToString()))
+					.Err(e) => return .Err(ZipErr(.IoError, "zip: failed to write extracted file: " + e.ToString()))
 				}
 			}
 			i += 1
@@ -249,7 +274,7 @@ def Writer {
 		let bytes = try self.Finish()
 		match fs.WriteBytes(filePath, bytes.AsSlice()) {
 			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(ZipError.New(.IoError, "zip: failed to write archive file: " + e.ToString()))
+			.Err(e) => .Err(ZipErr(.IoError, "zip: failed to write archive file: " + e.ToString()))
 		}
 	}
 }
@@ -260,7 +285,7 @@ def ZipStreamWriter {
 		let bytes = try self.Finish()
 		match fs.WriteBytes(filePath, bytes.AsSlice()) {
 			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(ZipError.New(.IoError, "zip: failed to write archive file: " + e.ToString()))
+			.Err(e) => .Err(ZipErr(.IoError, "zip: failed to write archive file: " + e.ToString()))
 		}
 	}
 }

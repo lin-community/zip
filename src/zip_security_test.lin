@@ -1,0 +1,276 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+/// Builds an adversarial overlapping-entry ZIP archive where `entryCount` Central Directory entries
+/// all reference the same Local File Header at offset 0 (David Fifield-style overlapping zip bomb).
+fun BuildOverlappingEntriesZip(entryCount: I64, compressed: List[U8], crc: U32, uncompSize: U32) -> List[U8] {
+	let out: List[U8] = []
+	let compSize = compressed.Len() as U32
+	let localName = "f000.bin"
+
+	// Single Local File Header + compressed payload at offset 0.
+	WriteU32LE(out, SIG_LOCAL_FILE)
+	WriteU16LE(out, VERSION_NEEDED_DEFLATE)
+	WriteU16LE(out, FLAG_UTF8)
+	WriteU16LE(out, METHOD_DEFLATE)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU32LE(out, crc)
+	WriteU32LE(out, compSize)
+	WriteU32LE(out, uncompSize)
+	WriteU16LE(out, localName.Len() as U16)
+	WriteU16LE(out, 0u16)
+	AppendStringBytes(out, localName)
+	out.AppendSlice(compressed.AsSlice())
+
+	// Central Directory with `entryCount` entries all pointing to offset 0.
+	let cdOff = out.Len() as U32
+	var i: I64 = 0
+	for i < entryCount {
+		WriteU32LE(out, SIG_CENTRAL_DIR)
+		WriteU16LE(out, VERSION_MADE_BY)
+		WriteU16LE(out, VERSION_NEEDED_DEFLATE)
+		WriteU16LE(out, FLAG_UTF8)
+		WriteU16LE(out, METHOD_DEFLATE)
+		WriteU16LE(out, 0u16)
+		WriteU16LE(out, 0u16)
+		WriteU32LE(out, crc)
+		WriteU32LE(out, compSize)
+		WriteU32LE(out, uncompSize)
+		WriteU16LE(out, localName.Len() as U16)
+		WriteU16LE(out, 0u16)
+		WriteU16LE(out, 0u16)
+		WriteU16LE(out, 0u16)
+		WriteU16LE(out, 0u16)
+		WriteU32LE(out, 0u32)
+		WriteU32LE(out, 0u32)
+		AppendStringBytes(out, localName)
+		i += 1
+	}
+	let cdSize = out.Len() as U32 - cdOff
+
+	// EOCD
+	WriteU32LE(out, SIG_EOCD)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, entryCount as U16)
+	WriteU16LE(out, entryCount as U16)
+	WriteU32LE(out, cdSize)
+	WriteU32LE(out, cdOff)
+	WriteU16LE(out, 0u16)
+	out
+}
+
+@Test
+fun TestZipBombSpoofedDeclaredUncompressedSizes(t: ^testing.Test) {
+	// 1. Under-declared bomb: compressed stream inflates to 64 KiB, but headers claim only 100 bytes.
+	let bombPayload = FillBytes(0u8, 65536)
+	let deflatedBomb = Deflate(bombPayload)
+	let underDeclared = BuildRawSingleDeflateZip("spoof_under.bin", deflatedBomb, Crc32Bytes(bombPayload), 100u32)
+
+	let archUnder = match Archive.OpenWithLimits(underDeclared, SecurityLimits.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("OpenWithLimits unexpectedly failed on spoofed header: " + e.ToString())
+			return
+		}
+	}
+	let entryUnder = archUnder.Entries()[0]
+
+	// ReadEntry, ReadEntrySecure, ReadEntryInto, and ExtractToSecure must all fail closed without expanding 64 KiB.
+	match archUnder.ReadEntry(entryUnder) {
+		.Ok(_) => t.Fail("ReadEntry must reject under-declared deflate bomb")
+		.Err(e) => t.Assert(e.kind == .SizeMismatch, "expected SizeMismatch on under-declared bomb")
+	}
+	match archUnder.ReadEntrySecure(entryUnder, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("ReadEntrySecure must reject under-declared deflate bomb")
+		.Err(e) => t.Assert(e.kind == .SizeMismatch, "expected SizeMismatch from ReadEntrySecure")
+	}
+	let keepBuf: List[U8] = [b'O', b'K']
+	match archUnder.ReadEntryInto(entryUnder, keepBuf) {
+		.Ok(_) => t.Fail("ReadEntryInto must reject under-declared deflate bomb")
+		.Err(e) => t.Assert(e.kind == .SizeMismatch, "expected SizeMismatch from ReadEntryInto")
+	}
+	t.Equal(keepBuf.Len(), 2)
+
+	let tmpDir = t.TempDir()
+	let underOut = tmpDir + "/under_out"
+	match archUnder.ExtractToSecure(underOut, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("ExtractToSecure must reject under-declared deflate bomb")
+		.Err(e) => t.Assert(e.kind == .SizeMismatch, "expected SizeMismatch from ExtractToSecure")
+	}
+	t.Assert(!fs.Exists(underOut + "/spoof_under.bin"), "spoofed bomb file must never be written")
+
+	// 2. Over-declared entry: stream inflates to 5 bytes, but headers claim 4096 bytes.
+	let small = StringToBytes("hello")
+	let smallDeflated = Deflate(small)
+	let overDeclared = BuildRawSingleDeflateZip("spoof_over.bin", smallDeflated, Crc32Bytes(small), 4096u32)
+	let archOver = match Archive.Open(overDeclared) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open overDeclared failed: " + e.ToString())
+			return
+		}
+	}
+	match archOver.Read("spoof_over.bin") {
+		.Ok(_) => t.Fail("Read must reject over-declared uncompressed size")
+		.Err(e) => t.Assert(e.kind == .SizeMismatch, "expected SizeMismatch on over-declared entry")
+	}
+}
+
+@Test
+fun TestZipBombOverlappingEntriesAndRatioBoundaries(t: ^testing.Test) {
+	// 1. Overlapping-entry (Fifield-style) zip bomb:
+	// Craft a payload whose single-entry ratio is moderate (~25:1, well below 100:1),
+	// then point 80 Central Directory entries at the exact same payload so archive-wide ratio exceeds 100:1.
+	let chunk = List[U8].WithCapacity(32768)
+	var state: U32 = 0xCAFEBABEu32
+	var i: I64 = 0
+	for i < 32768 {
+		// Mix low-entropy runs with short pseudo-random blocks to keep compressed size around ~1200-2000 bytes (~20:1).
+		if i % 64 < 4 {
+			state = state * 1664525u32 + 1013904223u32
+			chunk.Push(((state >> 24) & 0xFFu32) as U8)
+		} else {
+			chunk.Push(b'Z')
+		}
+		i += 1
+	}
+	let comp = Deflate(chunk)
+	// Ensure single entry ratio is strictly under 100:1 so only the archive-wide overlap check catches it.
+	t.Assert(comp.Len() > 328, "expected single-entry ratio < 100:1")
+	let overlapZip = BuildOverlappingEntriesZip(80, comp, Crc32Bytes(chunk), chunk.Len() as U32)
+	// Total declared = 80 * 32768 = 2.62 MiB while archiveLen < 10 KiB -> archive ratio > 250:1.
+	t.Assert(overlapZip.Len() < 10000)
+
+	match Archive.OpenWithLimits(overlapZip, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("OpenWithLimits must reject overlapping-entry zip bomb")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb on overlapping archive")
+	}
+
+	let overlapArch = match Archive.Open(overlapZip) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Archive.Open overlapZip failed: " + e.ToString())
+			return
+		}
+	}
+	let outDir = t.TempDir() + "/overlap_out"
+	match overlapArch.ExtractToSecure(outDir, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("ExtractToSecure must reject overlapping-entry zip bomb")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb on overlapping ExtractToSecure")
+	}
+	t.Assert(!fs.Exists(outDir), "overlapping bomb must be rejected before creating destDir")
+
+	// 2. Exact compression ratio boundary and zero-compressed-size bomb checks.
+	AssertOk(t, ValidateCompressionRatio(50, 5000, 100, 1024))
+	match ValidateCompressionRatio(50, 5001, 100, 1024) {
+		.Ok(_) => t.Fail("expected ZipBomb at ratio 5001/50 > 100")
+		.Err(e) => t.Assert(e.kind == .ZipBomb)
+	}
+	match ValidateCompressionRatio(0, 64, 100, 1024) {
+		.Ok(_) => t.Fail("expected ZipBomb for 0 compressed / 64 uncompressed even below minCheckBytes")
+		.Err(e) => t.Assert(e.kind == .ZipBomb)
+	}
+	AssertOk(t, ValidateCompressionRatio(0, 0, 100, 1024))
+
+	// 3. ExtractToSecure total archive budget cap (all entries individually valid, sum > maxTotalBytes).
+	var w = Writer.New()
+	AssertOk(t, w.AddStore("p1.bin", FillBytes(b'1', 2000)))
+	AssertOk(t, w.AddStore("p2.bin", FillBytes(b'2', 2000)))
+	let raw = match w.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+	var tight = SecurityLimits.Default()
+	tight.maxEntryBytes = 3000
+	tight.maxTotalBytes = 3500
+	match Archive.OpenWithLimits(raw, tight) {
+		.Ok(_) => t.Fail("OpenWithLimits must reject total > maxTotalBytes")
+		.Err(e) => t.Assert(e.kind == .ZipBomb)
+	}
+	let archTight = match Archive.Open(raw) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let budgetDir = t.TempDir() + "/budget_out"
+	match archTight.ExtractToSecure(budgetDir, tight) {
+		.Ok(_) => t.Fail("ExtractToSecure must reject total > maxTotalBytes")
+		.Err(e) => t.Assert(e.kind == .ZipBomb)
+	}
+	t.Assert(!fs.Exists(budgetDir), "budget failure must happen before creating destDir")
+}
+
+@Test
+fun TestPathTraversalAndExtractionCollisionHardening(t: ^testing.Test) {
+	// 1. Exhaustive traversal, drive, ADS, control-byte, and Windows device name rejections.
+	let badNames: List[String] = [
+		".", "./", "..", "../", "..\\", "a/b/../../..", #"a\b\..\..\c"#, "a/../b", "/root/pwn",
+		#"\root\pwn"#, #"\\unc\share\pwn"#, "C:rel.txt", "Z:/abs.txt", "d:\\abs.txt",
+		"dir/file.txt:ads", "dir/CON .txt", "dir/NUL.tar.gz", "COM1.bin", "LPT9", "a/trail.",
+		"a/trail ", "a/..",
+	]
+	for p in badNames {
+		match ValidateEntryName(p) {
+			.Ok(clean) => t.Fail("expected UnsafePath for '" + p + "', got '" + clean + "'")
+			.Err(e) => t.Assert(e.kind == .UnsafePath)
+		}
+	}
+
+	// Control characters 0x00, 0x01, 0x1F, 0x7F in entry names and 0x00 in destDir.
+	let ctrlBytes: List[U8] = [0u8, 1u8, 31u8, 127u8]
+	for cb in ctrlBytes {
+		let sb = StringBuilder.New()
+		sb.Append("ok/")
+		sb.AppendByte(cb)
+		sb.Append("x.txt")
+		match ValidateEntryName(sb.Build()) {
+			.Ok(_) => t.Fail("expected UnsafePath for control byte")
+			.Err(e) => t.Assert(e.kind == .UnsafePath)
+		}
+	}
+	let nullDestSb = StringBuilder.New()
+	nullDestSb.Append("/tmp/out")
+	nullDestSb.AppendByte(0u8)
+	match SafeExtractPath(nullDestSb.Build(), "safe.txt") {
+		.Ok(_) => t.Fail("expected UnsafePath for null byte in destDir")
+		.Err(e) => t.Assert(e.kind == .UnsafePath)
+	}
+
+	// Root destDir "/" must not produce double leading slash "//".
+	match SafeExtractPath("/", "a/b.txt") {
+		.Ok(joined) => t.Equal(joined, "/a/b.txt")
+		.Err(e) => t.Fail("SafeExtractPath('/', 'a/b.txt') failed: " + e.ToString())
+	}
+
+	// 2. File-vs-directory collision inside an archive fails closed via GuardZipExtractionTarget.
+	var w = Writer.New()
+	AssertOk(t, w.AddText("node", "regular file", METHOD_STORE))
+	AssertOk(t, w.AddText("node/child.txt", "nested under file", METHOD_STORE))
+	let collisionZip = match w.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish collisionZip failed: " + e.ToString())
+			return
+		}
+	}
+	let collisionArch = match Archive.Open(collisionZip) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open collisionZip failed: " + e.ToString())
+			return
+		}
+	}
+	match collisionArch.ExtractToSecure(t.TempDir() + "/collide", SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("expected IoError when file entry blocks nested child path")
+		.Err(e) => t.Assert(e.kind == .IoError, "expected IoError on file-vs-dir collision")
+	}
+}

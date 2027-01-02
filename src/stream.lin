@@ -6,14 +6,13 @@ const CRC32_INIT: U32 = 0xFFFFFFFF as U32
 /// Streaming ZIP writer emitting Local File Headers with Data Descriptor bit (`0x0008`).
 ///
 /// For `METHOD_STORE`, chunks are appended directly to the archive buffer while CRC-32 and byte counts
-/// are computed incrementally via slicing-by-8 without holding a separate copy of the entry payload.
+/// are computed incrementally via hardware CLMUL / slicing-by-8 without holding a separate copy of the entry payload.
 /// Supports both standard 32-bit and ZIP64 64-bit Data Descriptors and Central Directory records.
 pub struct ZipStreamWriter {
 	buf: List[U8]
 	entries: List[PendingEntry]
 	comment: String
 	forceZip64: Bool
-	crcTable: List[U32]
 	active: Bool
 	activeName: String
 	activeMethod: U16
@@ -34,7 +33,6 @@ def ZipStreamWriter {
 			entries: []
 			comment: ""
 			forceZip64: false
-			crcTable: []
 			active: false
 			activeName: ""
 			activeMethod: METHOD_STORE
@@ -57,7 +55,6 @@ def ZipStreamWriter {
 			entries: List[PendingEntry].WithCapacity(eCap)
 			comment: ""
 			forceZip64: false
-			crcTable: []
 			active: false
 			activeName: ""
 			activeMethod: METHOD_STORE
@@ -91,18 +88,18 @@ def ZipStreamWriter {
 	/// Begins a new streaming file entry, immediately writing its Local File Header with bit 3 (`0x0008`).
 	pub fun BeginEntry(var self, name: String, method: U16) -> Unit ! ZipError {
 		if self.finished {
-			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+			return .Err(ZipErr(.InvalidFormat, "zip: stream writer already finished"))
 		}
 		if self.active {
-			return .Err(ZipError.New(.InvalidFormat, "zip: previous streaming entry was not ended"))
+			return .Err(ZipErr(.InvalidFormat, "zip: previous streaming entry was not ended"))
 		}
 		let clean = try ValidateEntryName(name)
 		try ValidateEntryNameLength(clean)
 		if clean.EndsWith("/") {
-			return .Err(ZipError.New(.UnsafePath, "zip: file entry name must not end with '/': " + name))
+			return .Err(ZipErr(.UnsafePath, "zip: file entry name must not end with '/': " + name))
 		}
 		if method != METHOD_STORE && method != METHOD_DEFLATE {
-			return .Err(ZipError.New(.UnsupportedMethod, "zip: unsupported compression method"))
+			return .Err(ZipErr(.UnsupportedMethod, "zip: unsupported compression method"))
 		}
 
 		let localOff = self.buf.Len()
@@ -110,7 +107,7 @@ def ZipStreamWriter {
 		let extraLen: I64 = if useZip64 { 20 } else { 0 }
 		let needed = 30 + clean.Len() + extraLen
 		if I64_MAX - self.buf.Len() < needed {
-			return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+			return .Err(ZipErr(.SizeMismatch, "zip: archive buffer capacity overflow"))
 		}
 		let versionNeeded = if useZip64 {
 			VERSION_NEEDED_ZIP64
@@ -133,7 +130,9 @@ def ZipStreamWriter {
 		self.activeCompSize = 0
 		self.activeUncompSize = 0
 		self.activeZip64 = useZip64
-		self.deflatePending.Clear()
+		if self.deflatePending.Len() > 0 {
+			self.deflatePending.Clear()
+		}
 		.Ok(.())
 	}
 
@@ -145,30 +144,30 @@ def ZipStreamWriter {
 	/// Appends a slice of bytes to the currently open streaming entry.
 	pub fun WriteChunkSlice(var self, chunk: Slice[U8]) -> Unit ! ZipError {
 		if self.finished {
-			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+			return .Err(ZipErr(.InvalidFormat, "zip: stream writer already finished"))
 		}
 		if !self.active {
-			return .Err(ZipError.New(.InvalidFormat, "zip: no active streaming entry"))
+			return .Err(ZipErr(.InvalidFormat, "zip: no active streaming entry"))
 		}
 		let n = chunk.Len()
 		if n == 0 {
 			return .Ok(.())
 		}
 		if I64_MAX - self.activeUncompSize < n {
-			return .Err(ZipError.New(.SizeMismatch, "zip: streaming entry uncompressed size overflow"))
+			return .Err(ZipErr(.SizeMismatch, "zip: streaming entry uncompressed size overflow"))
 		}
 		self.activeCrc = Crc32UpdateSlice(self.activeCrc, chunk)
 		self.activeUncompSize += n
 
 		if self.activeMethod == METHOD_STORE {
 			if I64_MAX - self.buf.Len() < n {
-				return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+				return .Err(ZipErr(.SizeMismatch, "zip: archive buffer capacity overflow"))
 			}
 			self.buf.AppendSlice(chunk)
 			self.activeCompSize += n
 		} else {
 			if I64_MAX - self.deflatePending.Len() < n {
-				return .Err(ZipError.New(.SizeMismatch, "zip: deflate staging buffer overflow"))
+				return .Err(ZipErr(.SizeMismatch, "zip: deflate staging buffer overflow"))
 			}
 			self.deflatePending.AppendSlice(chunk)
 		}
@@ -178,18 +177,18 @@ def ZipStreamWriter {
 	/// Finalizes the currently open streaming entry and emits its trailing Data Descriptor (`0x08074B50`).
 	pub fun EndEntry(var self) -> Unit ! ZipError {
 		if self.finished {
-			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+			return .Err(ZipErr(.InvalidFormat, "zip: stream writer already finished"))
 		}
 		if !self.active {
-			return .Err(ZipError.New(.InvalidFormat, "zip: no active streaming entry to end"))
+			return .Err(ZipErr(.InvalidFormat, "zip: no active streaming entry to end"))
 		}
 
 		if self.activeMethod == METHOD_DEFLATE {
 			let compressed = Deflate(self.deflatePending)
 			if I64_MAX - self.buf.Len() < compressed.Len() {
-				return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+				return .Err(ZipErr(.SizeMismatch, "zip: archive buffer capacity overflow"))
 			}
-			self.buf.AppendAll(compressed)
+			self.buf.AppendSlice(compressed.AsSlice())
 			self.activeCompSize = compressed.Len()
 			self.deflatePending.Clear()
 		}
@@ -197,12 +196,12 @@ def ZipStreamWriter {
 		let crc = self.activeCrc ^ CRC32_INIT
 		let needsZip64Sizes = self.activeCompSize >= ZIP_U32_MAX || self.activeUncompSize >= ZIP_U32_MAX
 		if needsZip64Sizes && !self.activeZip64 {
-			return .Err(ZipError.New(.SizeMismatch, "zip: streaming entry exceeded 4GiB without ZIP64 mode enabled"))
+			return .Err(ZipErr(.SizeMismatch, "zip: streaming entry exceeded 4GiB without ZIP64 mode enabled"))
 		}
 
 		let ddSize: I64 = if self.activeZip64 { 24 } else { 16 }
 		if I64_MAX - self.buf.Len() < ddSize {
-			return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+			return .Err(ZipErr(.SizeMismatch, "zip: archive buffer capacity overflow"))
 		}
 		self.buf.Reserve(ddSize)
 		AppendDataDescriptor(self.buf, crc, self.activeCompSize, self.activeUncompSize, self.activeZip64)
@@ -232,10 +231,10 @@ def ZipStreamWriter {
 	/// Adds a directory entry (stored with a trailing `/`).
 	pub fun AddDir(var self, name: String) -> Unit ! ZipError {
 		if self.finished {
-			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+			return .Err(ZipErr(.InvalidFormat, "zip: stream writer already finished"))
 		}
 		if self.active {
-			return .Err(ZipError.New(.InvalidFormat, "zip: cannot add directory while streaming entry is open"))
+			return .Err(ZipErr(.InvalidFormat, "zip: cannot add directory while streaming entry is open"))
 		}
 		let withSlash = if name.EndsWith("/") { name } else { name + "/" }
 		let clean = try ValidateEntryName(withSlash)
@@ -245,7 +244,7 @@ def ZipStreamWriter {
 		let extraLen: I64 = if useZip64 { 20 } else { 0 }
 		let needed = 30 + clean.Len() + extraLen
 		if I64_MAX - self.buf.Len() < needed {
-			return .Err(ZipError.New(.SizeMismatch, "zip: archive buffer capacity overflow"))
+			return .Err(ZipErr(.SizeMismatch, "zip: archive buffer capacity overflow"))
 		}
 		let versionNeeded = if useZip64 {
 			VERSION_NEEDED_ZIP64
@@ -273,10 +272,10 @@ def ZipStreamWriter {
 	/// Finalizes the streaming archive in place, writing Central Directory, optional ZIP64 EOCD/Locator, and EOCD.
 	pub fun Finish(var self) -> List[U8] ! ZipError {
 		if self.finished {
-			return .Err(ZipError.New(.InvalidFormat, "zip: stream writer already finished"))
+			return .Err(ZipErr(.InvalidFormat, "zip: stream writer already finished"))
 		}
 		if self.active {
-			return .Err(ZipError.New(.InvalidFormat, "zip: cannot finish archive with an open streaming entry"))
+			return .Err(ZipErr(.InvalidFormat, "zip: cannot finish archive with an open streaming entry"))
 		}
 		self.finished = true
 		try AppendCentralDirectoryAndEocd(self.buf, self.buf.Len(), self.entries, self.comment, self.forceZip64)

@@ -1,0 +1,504 @@
+//! In-memory ZIP and ZIP64 archive builder (`Writer`) and Central Directory / EOCD finalizers.
+
+struct PendingEntry {
+	name: String
+	method: U16
+	crc32: U32
+	compressedSize: I64
+	uncompressedSize: I64
+	flags: U16
+	localHeaderOffset: I64
+	externalAttr: U32
+	isZip64: Bool = false
+}
+
+struct ArchivePlan {
+	cdSize: I64
+	totalExtra: I64
+	emitZip64Eocd: Bool
+}
+
+fun ValidateEntryNameLength(name: String) -> Unit ! ZipError {
+	if name.Len() > 65535 {
+		return .Err(ZipErr(.InvalidFormat, "zip: entry name exceeds 65535-byte ZIP limit"))
+	}
+	.Ok(.())
+}
+
+fun ValidateU32Size(value: I64, label: String) -> Unit ! ZipError {
+	if value < 0 || value > ZIP_U32_MAX {
+		return .Err(ZipErr(.SizeMismatch, "zip: " + label + " exceeds 32-bit ZIP limit"))
+	}
+	.Ok(.())
+}
+
+@Cold
+fun RollbackZipBytes(dst: List[U8], targetLen: I64) {
+	for dst.Len() > targetLen {
+		_ = dst.Pop()
+	}
+}
+
+fun PlanCentralDirectory(
+	cdOffset: I64,
+	entries: List[PendingEntry],
+	comment: String,
+	forceZip64: Bool,
+) -> ArchivePlan ! ZipError {
+	if comment.Len() > ZIP_U16_MAX {
+		return .Err(ZipErr(.InvalidFormat, "zip: archive comment exceeds 65535 bytes"))
+	}
+	let entryCount = entries.Len()
+	var anyEntryZip64 = forceZip64
+	var cdSize: I64 = 0
+	var i: I64 = 0
+	for i < entryCount {
+		let e = entries[i]
+		try ValidateEntryNameLength(e.name)
+		let needUncomp64 = forceZip64 || e.uncompressedSize >= ZIP_U32_MAX
+		let needComp64 = forceZip64 || e.compressedSize >= ZIP_U32_MAX
+		let needOff64 = forceZip64 || e.localHeaderOffset >= ZIP_U32_MAX
+		if e.isZip64 || needUncomp64 || needComp64 || needOff64 {
+			anyEntryZip64 = true
+		}
+		var extraLen: I64 = 0
+		if needUncomp64 {
+			extraLen += 8
+		}
+		if needComp64 {
+			extraLen += 8
+		}
+		if needOff64 {
+			extraLen += 8
+		}
+		if extraLen > 0 {
+			extraLen += 4
+		}
+		let step = 46 + e.name.Len() + extraLen
+		if I64_MAX - cdSize < step {
+			return .Err(ZipErr(.SizeMismatch, "zip: central directory size overflow"))
+		}
+		cdSize += step
+		i += 1
+	}
+
+	let emitZip64Eocd = anyEntryZip64 || entryCount >= ZIP_U16_MAX || cdSize >= ZIP_U32_MAX || cdOffset >= ZIP_U32_MAX
+	let z64Overhead: I64 = if emitZip64Eocd {
+		ZIP64_EOCD_MIN_SIZE + ZIP64_LOCATOR_SIZE
+	} else {
+		0
+	}
+	let tailOverhead = 22 + comment.Len() + z64Overhead
+	if I64_MAX - cdSize < tailOverhead {
+		return .Err(ZipErr(.SizeMismatch, "zip: central directory size overflow"))
+	}
+	.Ok(ArchivePlan{
+		cdSize: cdSize
+		totalExtra: cdSize + tailOverhead
+		emitZip64Eocd: emitZip64Eocd
+	})
+}
+
+fun EmitCentralDirectoryAndEocd(
+	out: List[U8],
+	cdOffset: I64,
+	entries: List[PendingEntry],
+	comment: String,
+	forceZip64: Bool,
+	plan: ArchivePlan,
+) {
+	let entryCount = entries.Len()
+	var i: I64 = 0
+	for i < entryCount {
+		let e = entries[i]
+		let needUncomp64 = forceZip64 || e.uncompressedSize >= ZIP_U32_MAX
+		let needComp64 = forceZip64 || e.compressedSize >= ZIP_U32_MAX
+		let needOff64 = forceZip64 || e.localHeaderOffset >= ZIP_U32_MAX
+		let hasCdZip64 = needUncomp64 || needComp64 || needOff64
+
+		let versionNeeded = if hasCdZip64 || e.isZip64 {
+			VERSION_NEEDED_ZIP64
+		} else if e.method == METHOD_DEFLATE {
+			VERSION_NEEDED_DEFLATE
+		} else {
+			VERSION_NEEDED_STORE
+		}
+		let versionMade = if hasCdZip64 || e.isZip64 {
+			VERSION_NEEDED_ZIP64
+		} else {
+			VERSION_MADE_BY
+		}
+		let compField = if needComp64 {
+			ZIP64_SENTINEL_U32
+		} else {
+			e.compressedSize as U32
+		}
+		let uncompField = if needUncomp64 {
+			ZIP64_SENTINEL_U32
+		} else {
+			e.uncompressedSize as U32
+		}
+		let offField = if needOff64 {
+			ZIP64_SENTINEL_U32
+		} else {
+			e.localHeaderOffset as U32
+		}
+
+		AppendCentralDirHeader(
+			out,
+			versionMade,
+			versionNeeded,
+			e.flags,
+			e.method,
+			e.crc32,
+			compField,
+			uncompField,
+			e.externalAttr,
+			offField,
+			e.name,
+			needUncomp64,
+			e.uncompressedSize,
+			needComp64,
+			e.compressedSize,
+			needOff64,
+			e.localHeaderOffset,
+		)
+		i += 1
+	}
+
+	if plan.emitZip64Eocd {
+		AppendZip64EocdAndLocatorFast(out, entryCount, plan.cdSize, cdOffset, cdOffset + plan.cdSize)
+	}
+
+	let countField = if entryCount >= ZIP_U16_MAX || forceZip64 {
+		ZIP64_SENTINEL_U16
+	} else {
+		entryCount as U16
+	}
+	let cdSizeField = if plan.cdSize >= ZIP_U32_MAX || forceZip64 {
+		ZIP64_SENTINEL_U32
+	} else {
+		plan.cdSize as U32
+	}
+	let cdOffsetField = if cdOffset >= ZIP_U32_MAX || forceZip64 {
+		ZIP64_SENTINEL_U32
+	} else {
+		cdOffset as U32
+	}
+	AppendEocdRecord(out, countField, cdSizeField, cdOffsetField, comment)
+}
+
+fun AppendCentralDirectoryAndEocd(
+	out: List[U8],
+	cdOffset: I64,
+	entries: List[PendingEntry],
+	comment: String,
+	forceZip64: Bool,
+) -> Unit ! ZipError {
+	let plan = try PlanCentralDirectory(cdOffset, entries, comment, forceZip64)
+	if I64_MAX - out.Len() < plan.totalExtra {
+		return .Err(ZipErr(.SizeMismatch, "zip: archive output size overflow"))
+	}
+	out.Reserve(plan.totalExtra)
+	EmitCentralDirectoryAndEocd(out, cdOffset, entries, comment, forceZip64, plan)
+	.Ok(.())
+}
+
+fun FinalizeArchiveInto(
+	body: List[U8],
+	entries: List[PendingEntry],
+	comment: String,
+	forceZip64: Bool,
+	dst: List[U8],
+) -> I64 ! ZipError {
+	let plan = try PlanCentralDirectory(body.Len(), entries, comment, forceZip64)
+	if I64_MAX - body.Len() < plan.totalExtra {
+		return .Err(ZipErr(.SizeMismatch, "zip: archive output size overflow"))
+	}
+	let totalBytes = body.Len() + plan.totalExtra
+	if I64_MAX - dst.Len() < totalBytes {
+		return .Err(ZipErr(.SizeMismatch, "zip: archive output size overflow"))
+	}
+	let startLen = dst.Len()
+	dst.Reserve(totalBytes)
+	if body.Len() > 0 {
+		dst.AppendSlice(body.AsSlice())
+	}
+	EmitCentralDirectoryAndEocd(dst, body.Len(), entries, comment, forceZip64, plan)
+	.Ok(dst.Len() - startLen)
+}
+
+fun FinalizeArchiveBuffer(
+	body: List[U8],
+	entries: List[PendingEntry],
+	comment: String,
+	forceZip64: Bool,
+) -> List[U8] ! ZipError {
+	let plan = try PlanCentralDirectory(body.Len(), entries, comment, forceZip64)
+	if I64_MAX - body.Len() < plan.totalExtra {
+		return .Err(ZipErr(.SizeMismatch, "zip: archive output size overflow"))
+	}
+	let out = List[U8].WithCapacity(body.Len() + plan.totalExtra)
+	if body.Len() > 0 {
+		out.AppendSlice(body.AsSlice())
+	}
+	EmitCentralDirectoryAndEocd(out, body.Len(), entries, comment, forceZip64, plan)
+	.Ok(out)
+}
+
+/// In-memory ZIP and ZIP64 archive builder supporting Store (method 0) and Deflate (method 8).
+pub struct Writer {
+	buf: List[U8]
+	entries: List[PendingEntry]
+	comment: String
+	forceZip64: Bool = false
+	compressionLevel: I64 = 0
+}
+
+def Writer {
+	/// Creates a new empty ZIP `Writer` (upgrades to ZIP64 automatically when 32-bit/16-bit limits are exceeded).
+	pub fun New() -> Writer {
+		Writer{
+			buf: []
+			entries: []
+			comment: ""
+			forceZip64: false
+		}
+	}
+
+	/// Creates a new ZIP `Writer` pre-sized for approximately `capBytes` body bytes and `capEntries` entries.
+	pub fun WithCapacity(capBytes: I64, capEntries: I64) -> Writer {
+		let bCap = if capBytes > 0 { capBytes } else { 0 }
+		let eCap = if capEntries > 0 { capEntries } else { 0 }
+		Writer{
+			buf: List[U8].WithCapacity(bCap)
+			entries: List[PendingEntry].WithCapacity(eCap)
+			comment: ""
+			forceZip64: false
+		}
+	}
+
+	/// Creates a new empty ZIP `Writer` with ZIP64 records forced for all entries and EOCD.
+	pub fun NewZip64() -> Writer {
+		Writer{
+			buf: []
+			entries: []
+			comment: ""
+			forceZip64: true
+		}
+	}
+
+	/// Enables or disables forced ZIP64 emission.
+	pub fun SetForceZip64(var self, enabled: Bool) {
+		self.forceZip64 = enabled
+	}
+
+	/// Sets the DEFLATE compression level (`1..9`; `0` restores default level).
+	pub fun SetCompressionLevel(var self, level: I64) {
+		self.compressionLevel = level
+	}
+
+	/// Sets the archive-level comment written in the EOCD record.
+	pub fun SetComment(var self, comment: String) {
+		self.comment = comment
+	}
+
+	fun AppendFileEntry(
+		var self,
+		clean: String,
+		method: U16,
+		crc: U32,
+		uncompSize: I64,
+		payloadSlice: Slice[U8],
+	) -> Unit ! ZipError {
+		let localOff = self.buf.Len()
+		let compSize = payloadSlice.Len()
+		let useLfhZip64 = self.forceZip64 || compSize >= ZIP_U32_MAX || uncompSize >= ZIP_U32_MAX
+		let entryZip64 = useLfhZip64 || localOff >= ZIP_U32_MAX
+		let extraLen: I64 = if useLfhZip64 { 20 } else { 0 }
+
+		let versionNeeded = if useLfhZip64 {
+			VERSION_NEEDED_ZIP64
+		} else if method == METHOD_DEFLATE {
+			VERSION_NEEDED_DEFLATE
+		} else {
+			VERSION_NEEDED_STORE
+		}
+		let compField = if useLfhZip64 {
+			ZIP64_SENTINEL_U32
+		} else {
+			compSize as U32
+		}
+		let uncompField = if useLfhZip64 {
+			ZIP64_SENTINEL_U32
+		} else {
+			uncompSize as U32
+		}
+
+		let needed = 30 + clean.Len() + extraLen + compSize
+		if I64_MAX - self.buf.Len() < needed {
+			return .Err(ZipErr(.SizeMismatch, "zip: archive buffer capacity overflow"))
+		}
+		self.buf.Reserve(needed)
+		AppendLocalFileHeader(
+			self.buf,
+			versionNeeded,
+			FLAG_UTF8,
+			method,
+			crc,
+			compField,
+			uncompField,
+			clean,
+			useLfhZip64,
+			uncompSize,
+			compSize,
+		)
+		if compSize > 0 {
+			self.buf.AppendSlice(payloadSlice)
+		}
+
+		self.entries.Push(PendingEntry{
+			name: clean
+			method: method
+			crc32: crc
+			compressedSize: compSize
+			uncompressedSize: uncompSize
+			flags: FLAG_UTF8
+			localHeaderOffset: localOff
+			externalAttr: 0 as U32
+			isZip64: entryZip64
+		})
+		.Ok(.())
+	}
+
+	/// Adds a file entry from a borrowed `Slice[U8]` using the specified compression `method`
+	/// (`METHOD_STORE` or `METHOD_DEFLATE`). Zero extra payload copy for `METHOD_STORE`.
+	pub fun AddSlice(var self, name: String, data: Slice[U8], method: U16) -> Unit ! ZipError {
+		let clean = try ValidateEntryName(name)
+		try ValidateEntryNameLength(clean)
+		if clean.EndsWith("/") {
+			return .Err(ZipErr(.UnsafePath, "zip: file entry name must not end with '/': " + name))
+		}
+		if method == METHOD_STORE {
+			return self.AppendFileEntry(clean, METHOD_STORE, Crc32Slice(data), data.Len(), data)
+		}
+		if method != METHOD_DEFLATE {
+			return .Err(ZipErr(.UnsupportedMethod, "zip: unsupported compression method"))
+		}
+		let crc = Crc32Slice(data)
+		let uncompSize = data.Len()
+		let owned = List[U8].WithCapacity(uncompSize)
+		if uncompSize > 0 {
+			owned.AppendSlice(data)
+		}
+		let deflated = if self.compressionLevel > 0 {
+			DeflateLevel(owned, self.compressionLevel)
+		} else {
+			Deflate(owned)
+		}
+		self.AppendFileEntry(clean, METHOD_DEFLATE, crc, uncompSize, deflated.AsSlice())
+	}
+
+	/// Adds a file entry with raw bytes using the specified compression `method`
+	/// (`METHOD_STORE` or `METHOD_DEFLATE`).
+	pub fun AddBytes(var self, name: String, data: List[U8], method: U16) -> Unit ! ZipError {
+		if method == METHOD_STORE {
+			return self.AddSlice(name, data.AsSlice(), METHOD_STORE)
+		}
+		let clean = try ValidateEntryName(name)
+		try ValidateEntryNameLength(clean)
+		if clean.EndsWith("/") {
+			return .Err(ZipErr(.UnsafePath, "zip: file entry name must not end with '/': " + name))
+		}
+		if method != METHOD_DEFLATE {
+			return .Err(ZipErr(.UnsupportedMethod, "zip: unsupported compression method"))
+		}
+		let crc = Crc32Slice(data.AsSlice())
+		let payload = if self.compressionLevel > 0 {
+			DeflateLevel(data, self.compressionLevel)
+		} else {
+			Deflate(data)
+		}
+		self.AppendFileEntry(clean, METHOD_DEFLATE, crc, data.Len(), payload.AsSlice())
+	}
+
+	/// Adds an uncompressed (Store, method 0) file entry.
+	pub fun AddStore(var self, name: String, data: List[U8]) -> Unit ! ZipError {
+		self.AddBytes(name, data, METHOD_STORE)
+	}
+
+	/// Adds a Deflate-compressed (method 8) file entry.
+	pub fun AddDeflate(var self, name: String, data: List[U8]) -> Unit ! ZipError {
+		self.AddBytes(name, data, METHOD_DEFLATE)
+	}
+
+	/// Adds a text file entry using the specified compression `method`.
+	pub fun AddText(var self, name: String, text: String, method: U16) -> Unit ! ZipError {
+		self.AddSlice(name, text.Bytes(), method)
+	}
+
+	/// Adds a directory entry (stored with a trailing `/`).
+	pub fun AddDir(var self, name: String) -> Unit ! ZipError {
+		let withSlash = if name.EndsWith("/") { name } else { name + "/" }
+		let clean = try ValidateEntryName(withSlash)
+		try ValidateEntryNameLength(clean)
+		let localOff = self.buf.Len()
+		let useLfhZip64 = self.forceZip64
+		let entryZip64 = useLfhZip64 || localOff >= ZIP_U32_MAX
+		let extraLen: I64 = if useLfhZip64 { 20 } else { 0 }
+		let versionNeeded = if useLfhZip64 {
+			VERSION_NEEDED_ZIP64
+		} else {
+			VERSION_NEEDED_STORE
+		}
+
+		let needed = 30 + clean.Len() + extraLen
+		if I64_MAX - self.buf.Len() < needed {
+			return .Err(ZipErr(.SizeMismatch, "zip: archive buffer capacity overflow"))
+		}
+		self.buf.Reserve(needed)
+		let sizeField = if useLfhZip64 {
+			ZIP64_SENTINEL_U32
+		} else {
+			0u32
+		}
+		AppendLocalFileHeader(
+			self.buf,
+			versionNeeded,
+			FLAG_UTF8,
+			METHOD_STORE,
+			0u32,
+			sizeField,
+			sizeField,
+			clean,
+			useLfhZip64,
+			0,
+			0,
+		)
+
+		self.entries.Push(PendingEntry{
+			name: clean
+			method: METHOD_STORE
+			crc32: 0 as U32
+			compressedSize: 0
+			uncompressedSize: 0
+			flags: FLAG_UTF8
+			localHeaderOffset: localOff
+			externalAttr: 0x10 as U32
+			isZip64: entryZip64
+		})
+		.Ok(.())
+	}
+
+	/// Appends the finalized archive (local entries, Central Directory, optional ZIP64 EOCD/Locator, and EOCD)
+	/// directly into `dst`, returning the number of bytes appended. Leaves `dst` unchanged on error.
+	pub fun FinishInto(self, dst: List[U8]) -> I64 ! ZipError {
+		FinalizeArchiveInto(self.buf, self.entries, self.comment, self.forceZip64, dst)
+	}
+
+	/// Finalizes the archive by writing the Central Directory, optional ZIP64 EOCD/Locator,
+	/// and EOCD record, returning the ZIP bytes.
+	pub fun Finish(self) -> List[U8] ! ZipError {
+		FinalizeArchiveBuffer(self.buf, self.entries, self.comment, self.forceZip64)
+	}
+}

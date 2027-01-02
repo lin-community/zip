@@ -1,0 +1,227 @@
+//! Hardware CLMUL (`PMULL`/`PCLMULQDQ`) and portable slicing-by-8 IEEE 802.3 CRC-32.
+
+import core.cpu
+
+// Intel Gopal et al. bit-reflected IEEE 802.3 CRC-32 carry-less multiply folding constants.
+const CRC32_RK1: U64 = 0x154442bd4u64
+const CRC32_RK2: U64 = 0x1c6e41596u64
+const CRC32_RK3: U64 = 0x1751997d0u64
+const CRC32_RK4: U64 = 0x0ccaa009eu64
+const CRC32_RK5: U64 = 0x163cd6124u64
+const CRC32_BARRETT_MU: U64 = 0x1f7011641u64
+const CRC32_BARRETT_POLY: U64 = 0x1db710641u64
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	// SAFETY: caller guarantees `dp` has at least `head` readable bytes and `t0` has 256 readable U32 entries.
+	@Inline
+	@NoGC
+	unsafe fun Crc32ByteStepPtr(crcInit: U32, dp: *U8, head: I64, t0: *U32) -> U32 {
+		// SAFETY: caller guarantees `[0, head)` is readable from `dp` and `t0` has 256 entries.
+		unsafe {
+			var crc = crcInit
+			var i: I64 = 0
+			for i < head {
+				let idx = ((crc ^ (*(dp + i) as U32)) & 0xFFu32) as I64
+				crc = (crc >> 8u32) ^ *(t0 + idx)
+				i += 1
+			}
+			crc
+		}
+	}
+
+	/// Hardware `PMULL`/`PCLMULQDQ` 64-byte parallel IEEE 802.3 CRC-32 folding update.
+	// SAFETY: caller guarantees `dp` is 8-byte aligned, points to `n >= 64` readable bytes, `t0` has 256 U32 entries, and CPU supports CLMUL.
+	@NoGC
+	unsafe fun Crc32UpdateClmulAlignedPtr(crcInit: U32, dp: *U8, n: I64, t0: *U32) -> U32 {
+		// SAFETY: caller guarantees `dp` is 8-byte aligned with `n >= 64` readable bytes, `t0` has 256 U32 entries, and CPU supports CLMUL.
+		unsafe {
+			var x0Lo = *(dp as *U64) ^ (crcInit as U64)
+			var x0Hi = *((dp + 8) as *U64)
+			var x1Lo = *((dp + 16) as *U64)
+			var x1Hi = *((dp + 24) as *U64)
+			var x2Lo = *((dp + 32) as *U64)
+			var x2Hi = *((dp + 40) as *U64)
+			var x3Lo = *((dp + 48) as *U64)
+			var x3Hi = *((dp + 56) as *U64)
+
+			var p1Lo: U64 = 0u64
+			var p1Hi: U64 = 0u64
+			var p2Lo: U64 = 0u64
+			var p2Hi: U64 = 0u64
+			var q1Lo: U64 = 0u64
+			var q1Hi: U64 = 0u64
+			var q2Lo: U64 = 0u64
+			var q2Hi: U64 = 0u64
+			var r1Lo: U64 = 0u64
+			var r1Hi: U64 = 0u64
+			var r2Lo: U64 = 0u64
+			var r2Hi: U64 = 0u64
+			var s1Lo: U64 = 0u64
+			var s1Hi: U64 = 0u64
+			var s2Lo: U64 = 0u64
+			var s2Hi: U64 = 0u64
+
+			var off: I64 = 64
+			let limit64 = n - 64
+			for off <= limit64 {
+				let cur = dp + off
+				cpu.Clmul64Raw(x0Lo, CRC32_RK1, &p1Lo, &p1Hi)
+				cpu.Clmul64Raw(x0Hi, CRC32_RK2, &p2Lo, &p2Hi)
+				cpu.Clmul64Raw(x1Lo, CRC32_RK1, &q1Lo, &q1Hi)
+				cpu.Clmul64Raw(x1Hi, CRC32_RK2, &q2Lo, &q2Hi)
+				cpu.Clmul64Raw(x2Lo, CRC32_RK1, &r1Lo, &r1Hi)
+				cpu.Clmul64Raw(x2Hi, CRC32_RK2, &r2Lo, &r2Hi)
+				cpu.Clmul64Raw(x3Lo, CRC32_RK1, &s1Lo, &s1Hi)
+				cpu.Clmul64Raw(x3Hi, CRC32_RK2, &s2Lo, &s2Hi)
+
+				x0Lo = *(cur as *U64) ^ p1Lo ^ p2Lo
+				x0Hi = *((cur + 8) as *U64) ^ p1Hi ^ p2Hi
+				x1Lo = *((cur + 16) as *U64) ^ q1Lo ^ q2Lo
+				x1Hi = *((cur + 24) as *U64) ^ q1Hi ^ q2Hi
+				x2Lo = *((cur + 32) as *U64) ^ r1Lo ^ r2Lo
+				x2Hi = *((cur + 40) as *U64) ^ r1Hi ^ r2Hi
+				x3Lo = *((cur + 48) as *U64) ^ s1Lo ^ s2Lo
+				x3Hi = *((cur + 56) as *U64) ^ s1Hi ^ s2Hi
+
+				off += 64
+			}
+
+			// Fold 4x128-bit lanes down to 1x128-bit lane.
+			cpu.Clmul64Raw(x0Lo, CRC32_RK3, &p1Lo, &p1Hi)
+			cpu.Clmul64Raw(x0Hi, CRC32_RK4, &p2Lo, &p2Hi)
+			x1Lo = x1Lo ^ p1Lo ^ p2Lo
+			x1Hi = x1Hi ^ p1Hi ^ p2Hi
+
+			cpu.Clmul64Raw(x1Lo, CRC32_RK3, &p1Lo, &p1Hi)
+			cpu.Clmul64Raw(x1Hi, CRC32_RK4, &p2Lo, &p2Hi)
+			x2Lo = x2Lo ^ p1Lo ^ p2Lo
+			x2Hi = x2Hi ^ p1Hi ^ p2Hi
+
+			cpu.Clmul64Raw(x2Lo, CRC32_RK3, &p1Lo, &p1Hi)
+			cpu.Clmul64Raw(x2Hi, CRC32_RK4, &p2Lo, &p2Hi)
+			var xLo = x3Lo ^ p1Lo ^ p2Lo
+			var xHi = x3Hi ^ p1Hi ^ p2Hi
+
+			for n - off >= 16 {
+				let cur = dp + off
+				let nLo = *(cur as *U64)
+				let nHi = *((cur + 8) as *U64)
+				cpu.Clmul64Raw(xLo, CRC32_RK3, &p1Lo, &p1Hi)
+				cpu.Clmul64Raw(xHi, CRC32_RK4, &p2Lo, &p2Hi)
+				xLo = nLo ^ p1Lo ^ p2Lo
+				xHi = nHi ^ p1Hi ^ p2Hi
+				off += 16
+			}
+
+			// Fold 128-bit -> 64-bit -> 32-bit via Barrett reduction.
+			cpu.Clmul64Raw(xLo, CRC32_RK4, &p1Lo, &p1Hi)
+			let rLo = p1Lo ^ xHi
+			let rHi = p1Hi
+			cpu.Clmul64Raw(rLo & 0xFFFFFFFFu64, CRC32_RK5, &p2Lo, &p2Hi)
+			let s = ((rLo >> 32u64) | ((rHi & 0xFFFFFFFFu64) << 32u64)) ^ p2Lo
+
+			cpu.Clmul64Raw(s & 0xFFFFFFFFu64, CRC32_BARRETT_MU, &p1Lo, &p1Hi)
+			cpu.Clmul64Raw(p1Lo & 0xFFFFFFFFu64, CRC32_BARRETT_POLY, &p2Lo, &p2Hi)
+			var crc = ((s ^ p2Lo) >> 32u64) as U32
+
+			if off < n {
+				crc = Crc32ByteStepPtr(crc, dp + off, n - off, t0)
+			}
+			crc
+		}
+	}
+
+	@Inline
+	@NoGC
+	fun TryCrc32ClmulSlice(crcInit: U32, data: Slice[U8]) -> struct(Bool, U32) {
+		let n = data.Len()
+		if n >= 72 &&
+				((BuildTarget.ARCH == .AArch64 && cpu.Has(.Pmull)) ||
+				(BuildTarget.ARCH == .X86_64 && cpu.Has(.Pclmulqdq))) {
+			var out: U32 = crcInit
+			fixed (data, CRC32_T0) {
+				// SAFETY: `data` has `n >= 72` pinned bytes and `CRC32_T0` has 256 entries;
+				// optional 0..7 byte head step advances `dp` to an 8-byte aligned pointer with `rem >= 64`.
+				unsafe {
+					var dp = data.AsPtr()
+					var rem = n
+					let t0 = CRC32_T0.AsPtr()
+					let misalign = ((dp as U64) & 7u64) as I64
+					if misalign != 0 {
+						let head = 8 - misalign
+						out = Crc32ByteStepPtr(out, dp, head, t0)
+						dp = dp + head
+						rem -= head
+					}
+					out = Crc32UpdateClmulAlignedPtr(out, dp, rem, t0)
+				}
+			}
+			return .(true, out)
+		}
+		.(false, crcInit)
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@Inline
+	@NoGC
+	fun TryCrc32ClmulSlice(crcInit: U32, data: Slice[U8]) -> struct(Bool, U32) {
+		_ = data
+		.(false, crcInit)
+	}
+}
+
+/// Updates a running (pre-inverted) IEEE 802.3 CRC-32 accumulator over `data`.
+/// Uses hardware `PMULL`/`PCLMULQDQ` 64-byte folding when supported on ARM64/x86_64,
+/// falling back to portable slicing-by-8 on all other targets and short inputs.
+@NoGC
+fun Crc32UpdateSlice(crcInit: U32, data: Slice[U8]) -> U32 {
+	let n = data.Len()
+	if n == 0 {
+		return crcInit
+	}
+	let hw = TryCrc32ClmulSlice(crcInit, data)
+	if hw.0 {
+		return hw.1
+	}
+	var crc = crcInit
+	fixed (data, CRC32_T0, CRC32_T1, CRC32_T2, CRC32_T3, CRC32_T4, CRC32_T5, CRC32_T6, CRC32_T7) {
+		// SAFETY: `data` and all 8 static 256-entry CRC tables are pinned by `fixed`;
+		// loop reads `[i, i+8)` only while `n - i >= 8`, and all table indices are masked with `0xFF`.
+		unsafe {
+			let dp = data.AsPtr()
+			let t0 = CRC32_T0.AsPtr()
+			let t1 = CRC32_T1.AsPtr()
+			let t2 = CRC32_T2.AsPtr()
+			let t3 = CRC32_T3.AsPtr()
+			let t4 = CRC32_T4.AsPtr()
+			let t5 = CRC32_T5.AsPtr()
+			let t6 = CRC32_T6.AsPtr()
+			let t7 = CRC32_T7.AsPtr()
+			var i: I64 = 0
+			for n - i >= 8 {
+				let w0 = ReadU32LEPtr(dp, i)
+				let w1 = ReadU32LEPtr(dp, i + 4)
+				let c = crc ^ w0
+				let p1 = *(t7 + (c & 0xFFu32) as I64) ^ *(t6 + ((c >> 8u32) & 0xFFu32) as I64) ^ *(t5 + ((c >> 16u32) & 0xFFu32) as I64) ^ *(t4 + (c >> 24u32) as I64)
+				crc = p1 ^ *(t3 + (w1 & 0xFFu32) as I64) ^ *(t2 + ((w1 >> 8u32) & 0xFFu32) as I64) ^ *(t1 + ((w1 >> 16u32) & 0xFFu32) as I64) ^ *(t0 + (w1 >> 24u32) as I64)
+				i += 8
+			}
+			for i < n {
+				let idx = ((crc ^ (*(dp + i) as U32)) & 0xFFu32) as I64
+				crc = (crc >> 8u32) ^ *(t0 + idx)
+				i += 1
+			}
+		}
+	}
+	crc
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum over a borrowed `Slice[U8]` using hardware CLMUL or slicing-by-8.
+@NoGC
+pub fun Crc32Slice(data: Slice[U8]) -> U32 {
+	if data.Len() == 0 {
+		return 0u32
+	}
+	Crc32UpdateSlice(0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+}
