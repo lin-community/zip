@@ -1,6 +1,6 @@
 [package]
 name = "zip"
-version = "0.1.7"
+version = "0.1.8"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin ZIP/ZIP64 archive reader, writer, and streaming Data Descriptor writer with Store, Deflate, Zip Slip, and zip-bomb ratio protection."

@@ -1,0 +1,319 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun BuildCorruptMethodZip(name: String, method: U16, payload: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	let crc = Crc32Bytes(payload)
+	let sz = payload.Len() as U32
+	WriteU32LE(out, SIG_LOCAL_FILE)
+	WriteU16LE(out, VERSION_NEEDED_DEFLATE)
+	WriteU16LE(out, FLAG_UTF8)
+	WriteU16LE(out, method)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU32LE(out, crc)
+	WriteU32LE(out, sz)
+	WriteU32LE(out, sz)
+	WriteU16LE(out, name.Len() as U16)
+	WriteU16LE(out, 0u16)
+	AppendStringBytes(out, name)
+	out.AppendSlice(payload.AsSlice())
+
+	let cdOff = out.Len() as U32
+	WriteU32LE(out, SIG_CENTRAL_DIR)
+	WriteU16LE(out, VERSION_MADE_BY)
+	WriteU16LE(out, VERSION_NEEDED_DEFLATE)
+	WriteU16LE(out, FLAG_UTF8)
+	WriteU16LE(out, method)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU32LE(out, crc)
+	WriteU32LE(out, sz)
+	WriteU32LE(out, sz)
+	WriteU16LE(out, name.Len() as U16)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU32LE(out, 0u32)
+	WriteU32LE(out, 0u32)
+	AppendStringBytes(out, name)
+	let cdSize = out.Len() as U32 - cdOff
+
+	WriteU32LE(out, SIG_EOCD)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 0u16)
+	WriteU16LE(out, 1u16)
+	WriteU16LE(out, 1u16)
+	WriteU32LE(out, cdSize)
+	WriteU32LE(out, cdOff)
+	WriteU16LE(out, 0u16)
+	out
+}
+
+@Test
+fun TestZipSlipArchiveExtractionMatrix(t: ^testing.Test) {
+	let payload = StringToBytes("zip-slip-sentinel")
+	let evilNames: List[String] = [
+		"../escape.txt", "sub/../../escape.txt", "/etc/passwd", #"\Windows\System32\evil.dll"#,
+		#"\\unc\share\evil.txt"#, "C:drive_rel.txt", #"D:\drive_abs.txt"#, #"nested\..\evil.txt"#,
+		"dir/CON.txt", "dir/NUL.log", "dir/stream:ads.txt", "trail/dot.", "trail/space ",
+	]
+	let root = t.TempDir()
+	var idx: I64 = 0
+	for name in evilNames {
+		let raw = BuildRawSingleEntryZip(name, payload)
+		let arch = match Archive.Open(raw) {
+			.Ok(a) => a
+			.Err(e) => {
+				t.Fail("Open raw zip failed for " + name + ": " + e.ToString())
+				return
+			}
+		}
+		let outDir = root + "/case_" + idx.ToString()
+		match arch.ExtractToSecure(outDir, SecurityLimits.Default()) {
+			.Ok(_) => t.Fail("ExtractToSecure must reject Zip-Slip entry: " + name)
+			.Err(e) => t.Assert(e.kind == .UnsafePath, "expected UnsafePath for " + name + ", got " + e.ToString())
+		}
+		match arch.ExtractTo(outDir) {
+			.Ok(_) => t.Fail("ExtractTo must reject Zip-Slip entry: " + name)
+			.Err(e) => t.Assert(e.kind == .UnsafePath, "expected UnsafePath in ExtractTo for " + name)
+		}
+		t.Assert(!fs.Exists(outDir), "Zip-Slip archive must not create output dir for " + name)
+		idx += 1
+	}
+
+	// Symlink entry (Unix mode 0120777 in upper 16 bits of externalAttr) rejected by default limits.
+	let symlinkAttr = (0xA1FF as U32) << 16
+	let symRaw = BuildRawSingleEntryZipWithAttr("links/pwn", StringToBytes("/etc/passwd"), symlinkAttr)
+	let symArch = match Archive.Open(symRaw) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open symlink archive failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(symArch.Entries()[0].IsSymlink(), "expected symlink entry flag")
+	let symOut = root + "/sym_out"
+	match symArch.ExtractToSecure(symOut, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("ExtractToSecure must reject symlink by default")
+		.Err(e) => t.Assert(e.kind == .UnsafePath, "expected UnsafePath for symlink, got " + e.ToString())
+	}
+	t.Assert(!fs.Exists(symOut), "symlink rejection must not create output dir")
+}
+
+@Test
+fun TestZipBombExtremeRatioMaxEntriesAndCorruption(t: ^testing.Test) {
+	// 1. Extreme compression-ratio zip bomb (512 KiB zeroes compresses to ~515 bytes -> ratio ~1000:1).
+	let zeros = FillBytes(0u8, 524288)
+	var wb = Writer.New()
+	AssertOk(t, wb.AddDeflate("bomb.bin", zeros))
+	let bombBytes = match wb.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish bomb archive failed: " + e.ToString())
+			return
+		}
+	}
+	match Archive.OpenWithLimits(bombBytes, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("OpenWithLimits must reject 1000:1 zip bomb")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb from OpenWithLimits")
+	}
+	let bombArch = match Archive.Open(bombBytes) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open bombBytes failed: " + e.ToString())
+			return
+		}
+	}
+	match bombArch.ReadEntrySecure(bombArch.Entries()[0], SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("ReadEntrySecure must reject 1000:1 zip bomb")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb from ReadEntrySecure")
+	}
+	let bombOut = t.TempDir() + "/bomb_out"
+	match bombArch.ExtractToSecure(bombOut, SecurityLimits.Default()) {
+		.Ok(_) => t.Fail("ExtractToSecure must reject 1000:1 zip bomb")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb from ExtractToSecure")
+	}
+	t.Assert(!fs.Exists(bombOut), "zip bomb must fail before creating output directory")
+
+	// 2. maxEntries cap enforcement.
+	var wm = Writer.New()
+	var i: I64 = 0
+	for i < 8 {
+		AssertOk(t, wm.AddText("f" + i.ToString() + ".txt", "ok", METHOD_STORE))
+		i += 1
+	}
+	let multiRaw = match wm.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Finish multiRaw failed: " + e.ToString())
+			return
+		}
+	}
+	var capLimits = SecurityLimits.Default()
+	capLimits.maxEntries = 5
+	match Archive.OpenWithLimits(multiRaw, capLimits) {
+		.Ok(_) => t.Fail("OpenWithLimits must reject archive exceeding maxEntries")
+		.Err(e) => t.Assert(e.kind == .ZipBomb, "expected ZipBomb on maxEntries exceeded")
+	}
+
+	// 3. Truncated archives at critical offsets must return InvalidFormat without panicking.
+	let cuts: List[I64] = [0, 4, 16, 21, 30, multiRaw.Len() / 2, multiRaw.Len() - 1]
+	for cut in cuts {
+		let trunc = SliceBytes(multiRaw, 0, cut)
+		match Archive.Open(trunc) {
+			.Ok(_) => t.Fail("expected error opening truncated archive of len " + cut.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidFormat, "expected InvalidFormat on truncated len " + cut.ToString())
+		}
+	}
+
+	// 4. Corrupted CRC-32 on stored entry.
+	let goodPayload = StringToBytes("integrity-check-payload-0123456789")
+	let storedRaw = BuildRawSingleEntryZip("data.bin", goodPayload)
+	let corruptCrc = SliceBytes(storedRaw, 0, storedRaw.Len())
+	corruptCrc[30 + 8] = corruptCrc[30 + 8] ^ 0xFFu8
+	let corruptArch = match Archive.Open(corruptCrc) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open corruptCrc failed: " + e.ToString())
+			return
+		}
+	}
+	match corruptArch.Read("data.bin") {
+		.Ok(_) => t.Fail("expected CrcMismatch on flipped payload byte")
+		.Err(e) => t.Assert(e.kind == .CrcMismatch, "expected CrcMismatch, got " + e.ToString())
+	}
+
+	// 5. Corrupted DEFLATE stream bytes & unsupported method & missing entry.
+	let badDeflate = BuildRawSingleDeflateZip("bad.deflate", [0xFFu8, 0xFFu8, 0x00u8, 0xAAu8], 0x12345678u32, 64u32)
+	let badDefArch = match Archive.Open(badDeflate) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open badDeflate failed: " + e.ToString())
+			return
+		}
+	}
+	match badDefArch.Read("bad.deflate") {
+		.Ok(_) => t.Fail("expected CorruptDeflate on invalid deflate bytes")
+		.Err(e) => t.Assert(e.kind == .CorruptDeflate, "expected CorruptDeflate, got " + e.ToString())
+	}
+	match badDefArch.Read("does-not-exist.txt") {
+		.Ok(_) => t.Fail("expected EntryNotFound")
+		.Err(e) => t.Assert(e.kind == .EntryNotFound)
+	}
+
+	let unsupRaw = BuildCorruptMethodZip("m99.bin", 99u16, StringToBytes("abc"))
+	let unsupArch = match Archive.Open(unsupRaw) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("Open unsupRaw failed: " + e.ToString())
+			return
+		}
+	}
+	match unsupArch.Read("m99.bin") {
+		.Ok(_) => t.Fail("expected UnsupportedMethod for method 99")
+		.Err(e) => t.Assert(e.kind == .UnsupportedMethod)
+	}
+}
+
+@Test
+fun TestConcurrentArchiveReadWriteParity(t: ^testing.Test) {
+	let workers: I64 = 6
+	let rounds: I64 = 12
+	let doneCh = Channel[String].New(workers)
+
+	var wId: I64 = 0
+	for wId < workers {
+		let id = wId
+		_ = spawn {
+			var r: I64 = 0
+			var errMsg = ""
+			for r < rounds && errMsg == "" {
+				let payload = List[U8].WithCapacity(2048)
+				var s: U32 = 0x9E3779B9u32 ^ (id as U32 + 1u32) * 2654435761u32 ^ r as U32 * 40503u32
+				var j: I64 = 0
+				for j < 2048 {
+					if (j & 31) < 20 {
+						payload.Push((id + r + (j & 7) & 0xFF) as U8)
+					} else {
+						s = s * 1664525u32 + 1013904223u32
+						payload.Push(((s >> 24) & 0xFFu32) as U8)
+					}
+					j += 1
+				}
+
+				var w = if (r & 1) == 0 {
+					Writer.WithCapacity(4, 4096)
+				} else {
+					Writer.NewZip64()
+				}
+				match w.AddStore("store.bin", payload) {
+					.Ok(_) => {}
+					.Err(e) => {
+						errMsg = "AddStore: " + e.ToString()
+						break
+					}
+				}
+				match w.AddDeflate("deflate.bin", payload) {
+					.Ok(_) => {}
+					.Err(e) => {
+						errMsg = "AddDeflate: " + e.ToString()
+						break
+					}
+				}
+				let archiveBytes = match w.Finish() {
+					.Ok(b) => b
+					.Err(e) => {
+						errMsg = "Finish: " + e.ToString()
+						break
+					}
+				}
+				let arch = match Archive.OpenWithLimits(archiveBytes, SecurityLimits.Default()) {
+					.Ok(a) => a
+					.Err(e) => {
+						errMsg = "OpenWithLimits: " + e.ToString()
+						break
+					}
+				}
+				let gotDeflate = match arch.ReadEntrySecure(arch.Entries()[1], SecurityLimits.Default()) {
+					.Ok(b) => b
+					.Err(e) => {
+						errMsg = "ReadEntrySecure: " + e.ToString()
+						break
+					}
+				}
+				let gotStore = match arch.ReadStoredSlice(arch.Entries()[0]) {
+					.Ok(sl) => sl
+					.Err(e) => {
+						errMsg = "ReadStoredSlice: " + e.ToString()
+						break
+					}
+				}
+				if gotDeflate.Len() != payload.Len() || gotStore.Len() != payload.Len() {
+					errMsg = "length mismatch"
+					break
+				}
+				if Crc32Bytes(gotDeflate) != Crc32Bytes(payload) || Crc32Slice(gotStore) != Crc32Bytes(payload) {
+					errMsg = "crc mismatch"
+					break
+				}
+				r += 1
+			}
+			_ = doneCh.TrySend(errMsg)
+		}
+
+		wId += 1
+	}
+
+	var done: I64 = 0
+	for done < workers {
+		match <-doneCh {
+			.Some(msg) => t.Equal(msg, "")
+			.None => t.Fail("worker channel closed unexpectedly")
+		}
+		done += 1
+	}
+}

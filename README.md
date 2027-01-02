@@ -28,20 +28,19 @@ Since `0.1.1`, `zip` reuses the published pure-Lin `lin-community/gzip` package 
 
 ## Benchmarks
 
-Measured on Apple M6 with `Lin 0.22.0-rc.1 --opt speed` (`lin bench --opt speed --samples 5 --time 200ms`) and 1 MiB (`256x4KiB`) vs Go `1.27.5` `archive/zip` & Python `3.15.2` `zipfile`:
+Measured with the official `Lin 0.22.0` toolchain (`lin bench --opt speed --samples 5 --time 200ms`) on `aarch64-macos` (`zip 0.1.8`):
 
-| Benchmark | `zip 0.1.4` | `zip 0.1.5` | Speedup | Go `1.27.5` | Python `3.15.2` |
-|---|---:|---:|---:|---:|---:|
-| `crc32_slice_64k` (`0 allocs`) | — | **21.9 us (2.78 GB/s)** | — | — | — |
-| `store_write_16x4k` / `WithCap+Into` | 228.9 us (273 MB/s) | 62.5 / **39.1 us (1.56 GB/s)** | 3.66x / **5.85x** | — | — |
-| `store_read_16x4k` / `ReadStoredSlice` | 180.3 us (347 MB/s) | 38.0 / **34.3 us (1.78 GB/s)** | 4.74x / **5.26x** | — | — |
-| `stream_store_write_16x4k` | 237.6 us (263 MB/s) | **46.1 us (1.32 GB/s)** | **5.15x** | — | — |
-| `deflate_write_16x4k` | 1.4 ms (43.5 MB/s) | **582.1 us (107.4 MB/s)** | **2.41x** | — | — |
-| `deflate_read_16x4k` | 426.9 us (146 MB/s) | **159.6 us (391.5 MB/s)** | **2.67x** | — | — |
-| 1 MiB (`256x4KiB`) STORE Write / `WithCap+Into` | 3,003 us (333 MB/s) | 741 / **609 us (1.64 GB/s)** | 4.05x / **4.93x** | 432 us (2.32 GB/s) | 945 us (1.06 GB/s) |
-| 1 MiB (`256x4KiB`) STORE StreamWrite | 3,535 us (283 MB/s) | **659 us (1.52 GB/s)** | **5.36x** | — | 945 us (1.06 GB/s) |
-| 1 MiB (`256x4KiB`) STORE Open+Read / `ReadStoredSlice` | 2,399 us (417 MB/s) | 550 / **444 us (2.25 GB/s)** | 4.36x / **5.40x** | 517 us (1.93 GB/s) | 993 us (1.01 GB/s) |
-| 1 MiB (`256x4KiB`) DEFLATE Open+Read | 4,926 us (203 MB/s) | **3,136 us (319 MB/s)** | **1.57x** | 1,408 us (710 MB/s) | 1,738 us (576 MB/s) |
+| Benchmark | `zip 0.1.8` Median | Throughput | B/op | allocs/op |
+|---|---:|---:|---:|---:|
+| `crc32_slice_64k` | **21.2 us** | **2.88 GB/s** | 0 B | 0 |
+| `store_write_16x4k` / `store_withcap_into_16x4k` | 46.4 / **37.0 us** | 1.32 / **1.65 GB/s** | 315.5 / 66.8 KB | 12 / 4 |
+| `store_read_16x4k` / `store_read_slice_16x4k` | 34.6 / **29.3 us** | 1.77 / **2.08 GB/s** | 66.5 / 1.8 KB | 50 / 18 |
+| `deflate_write_16x4k` | **592.5 us** | **105.5 MB/s** | 615.6 KB | 444 |
+| `deflate_read_16x4k` | **167.4 us** | **373.3 MB/s** | 114.8 KB | 193 |
+| `zip64_store_write_16x4k` | **56.8 us** | **1.07 GB/s** | 316.4 KB | 12 |
+| `zip64_store_read_16x4k` | **42.7 us** | **1.43 GB/s** | 66.5 KB | 50 |
+| `stream_store_write_16x4k` | **45.9 us** | **1.33 GB/s** | 250.0 KB | 12 |
+| `stream_deflate_write_16x4k` | **689.8 us** | **90.6 MB/s** | 616.8 KB | 446 |
 
 ## Installation
 
@@ -49,7 +48,7 @@ Add `lin-community/zip` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/zip" = "0.1.5"
+"lin-community/zip" = "0.1.8"
 ```
 
 Then fetch and build:
